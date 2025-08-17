@@ -1,0 +1,15 @@
+PyQt5==5.15.9
+opencv-python==4.8.1.78
+ultralytics==8.3.170
+numpy==1.24.3
+mss==9.0.1
+pygetwindow==0.0.9
+easyocr==1.7.0
+requests==2.31.0
+Pillow==10.0.1
+torch==2.0.1
+torchvision==0.15.2
+pynput==1.7.6
+pywin32==306
+openvino==2023.1.0
+PyInstaller==5.13.2

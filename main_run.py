@@ -3,6 +3,11 @@ main_run.py - 主UI界面和控制器
 专注于UI界面和模块调用，不包含具体的检测逻辑
 """
 
+import warnings
+# 忽略依赖库的弃用警告
+warnings.filterwarnings("ignore", category=FutureWarning)
+warnings.filterwarnings("ignore", category=DeprecationWarning)
+
 import sys
 import threading
 import time
@@ -23,16 +28,43 @@ import mss
 from window_manager import WindowManager
 from input_controllers import get_available_controllers, create_input_controller
 
+# 启用单例管理器 - 这是关键！
+from singletons import enable_singletons, get_yolo_model
+enable_singletons()
+
 
 def get_machine_code():
-    """获取机器码"""
+    """获取机器码 - 使用注册表MachineGuid"""
     try:
-        cmd = 'wmic cpu get ProcessorId'
-        output = subprocess.check_output(cmd, shell=True).decode().split('\n')[1].strip()
-        return hashlib.sha256(output.encode()).hexdigest()
+        print("使用注册表获取机器码...")
+        import winreg
+        
+        # 打开注册表键
+        key = winreg.OpenKey(
+            winreg.HKEY_LOCAL_MACHINE, 
+            r"SOFTWARE\Microsoft\Cryptography",
+            0,
+            winreg.KEY_READ
+        )
+        
+        # 读取MachineGuid值
+        machine_guid, _ = winreg.QueryValueEx(key, "MachineGuid")
+        winreg.CloseKey(key)
+        
+        # 生成哈希
+        machine_code = hashlib.sha256(machine_guid.encode('utf-8')).hexdigest()
+        print(f"注册表方法成功获取机器码: {machine_guid[:8]}...")
+        return machine_code
+        
     except Exception as e:
-        print(f"获取机器码失败: {e}")
-        return "default_machine_code"
+        print(f"注册表方法失败: {e}")
+        # 如果注册表失败，使用简单的系统信息备用
+        import platform
+        import os
+        fallback_info = f"{platform.node()}-{platform.machine()}-{os.environ.get('USERNAME', 'unknown')}"
+        machine_code = hashlib.sha256(fallback_info.encode('utf-8')).hexdigest()
+        print(f"使用备用方法生成机器码")
+        return machine_code
 
 
 class GameAutomationWindow(QWidget):
@@ -42,14 +74,14 @@ class GameAutomationWindow(QWidget):
         super().__init__()
         print("初始化GameAutomationWindow...")
         
-        # 状态变量
-        self.stop_event = threading.Event()
-        self.automation_thread = None
-        self.detection_thread = None
-        
         # 自动化模块（延迟导入）
         self.zhongmo_automator = None
         self.yaoqi_automator = None
+        
+        # 线程管理
+        self.automation_thread = None
+        self.detection_thread = None
+        self.stop_event = threading.Event()
         
         # 验证状态
         self.is_verified = False
@@ -65,11 +97,11 @@ class GameAutomationWindow(QWidget):
         # 初始化时检查游戏窗口
         self.check_game_window_on_startup()
         
-        # 设置定时器用于UI更新
+        # 设置定时器用于UI更新 - 降低频率避免崩溃
         print("设置定时器...")
         self.timer = QTimer()
         self.timer.timeout.connect(self.update_status)
-        self.timer.start(1000)  # 每秒更新一次
+        self.timer.start(5000)  # 改为每5秒更新一次，降低崩溃风险
         print("定时器启动完成")
     
     def init_ui(self):
@@ -288,6 +320,33 @@ class GameAutomationWindow(QWidget):
         """)
         button_container.addWidget(self.detection_button)
         
+        # 自动加血选项
+        self.auto_heal_checkbox = QCheckBox("自动回血（药品放快捷键1，低于60%自动加血）")
+        self.auto_heal_checkbox.setStyleSheet("""
+            QCheckBox {
+                font-size: 13px;
+                font-weight: bold;
+                color: #333;
+                spacing: 8px;
+            }
+            QCheckBox::indicator {
+                width: 18px;
+                height: 18px;
+            }
+            QCheckBox::indicator:unchecked {
+                border: 2px solid #ccc;
+                background-color: white;
+                border-radius: 3px;
+            }
+            QCheckBox::indicator:checked {
+                border: 2px solid #4CAF50;
+                background-color: #4CAF50;
+                border-radius: 3px;
+            }
+        """)
+        self.auto_heal_checkbox.setChecked(True)  # 默认开启
+        button_container.addWidget(self.auto_heal_checkbox)
+        
         # 将按钮区域添加到主水平布局的右侧
         config_and_control_layout.addLayout(button_container)
         
@@ -434,74 +493,108 @@ class GameAutomationWindow(QWidget):
             traceback.print_exc()
     
     def verify_key(self):
-        """验证卡密"""
-        key = self.key_input.text().strip()
-        if not key:
-            QMessageBox.warning(self, '错误', '请输入有效卡密')
-            return
-
-        machine_code = get_machine_code()
-        self.login_button.setEnabled(False)
-        self.login_button.setText("验证中...")
-        
+        """验证卡密 - 添加安全处理"""
         try:
-            response = requests.post(
-                'http://139.196.94.227:5000/verify',
-                json={'card': key, 'device_id': machine_code},
-                timeout=5
-            )
+            key = self.key_input.text().strip()
+            if not key:
+                QMessageBox.warning(self, '错误', '请输入有效卡密')
+                return
 
-            if response.status_code == 200:
-                data = response.json()
-                status = data.get('status')
-                message = data.get('message', '')
-                
-                if status == 'success':
-                    expiry_date = data.get('expiry_date', '')
-                    try:
-                        expire_time = datetime.strptime(expiry_date, '%Y-%m-%d %H:%M:%S')
-                        if expire_time > datetime.now():
+            machine_code = get_machine_code()
+            self.login_button.setEnabled(False)
+            self.login_button.setText("验证中...")
+            
+            # 强制刷新UI
+            QApplication.processEvents()
+            
+            try:
+                response = requests.post(
+                    'http://139.196.94.227:5000/verify',
+                    json={'card': key, 'device_id': machine_code},
+                    timeout=5
+                )
+
+                if response.status_code == 200:
+                    data = response.json()
+                    status = data.get('status')
+                    message = data.get('message', '')
+                    
+                    if status == 'success':
+                        expiry_date = data.get('expiry_date', '')
+                        try:
+                            expire_time = datetime.strptime(expiry_date, '%Y-%m-%d %H:%M:%S')
+                            if expire_time > datetime.now():
+                                self.is_verified = True
+                                
+                                # 安全地更新UI
+                                try:
+                                    self.start_button.setEnabled(True)
+                                    self.log(f"登录成功！有效期至：{expiry_date}")
+                                    
+                                    # 保存配置
+                                    self.save_config()
+                                    
+                                    # 更新UI - 分步进行，避免一次性操作过多
+                                    self.login_button.setText("已验证")
+                                    QApplication.processEvents()
+                                    
+                                    self.login_button.setStyleSheet("QPushButton { background-color: #4CAF50; color: white; font-size: 12px; padding: 8px; }")
+                                    QApplication.processEvents()
+                                    
+                                    self.key_input.setEnabled(False)
+                                    QApplication.processEvents()
+                                    
+                                    # 显示成功消息
+                                    QMessageBox.information(self, '成功', f'{message}！有效期至：{expiry_date}')
+                                    
+                                except Exception as ui_error:
+                                    print(f"UI更新错误: {ui_error}")
+                                    # 即使UI更新失败，验证状态仍然有效
+                                
+                            else:
+                                self.log("卡密已过期，请更换有效卡密")
+                                QMessageBox.warning(self, '错误', '卡密已过期，请更换有效卡密')
+                        except ValueError:
+                            # 处理日期解析失败的情况
+                            self.log(f"验证成功: {message}")
                             self.is_verified = True
                             self.start_button.setEnabled(True)
-                            self.log(f"登录成功！有效期至：{expiry_date}")
-                            QMessageBox.information(self, '成功', f'{message}！有效期至：{expiry_date}')
-                            
-                            # 保存配置
                             self.save_config()
                             
-                            # 更新UI
                             self.login_button.setText("已验证")
                             self.login_button.setStyleSheet("QPushButton { background-color: #4CAF50; color: white; font-size: 12px; padding: 8px; }")
                             self.key_input.setEnabled(False)
-                        else:
-                            self.log("卡密已过期，请更换有效卡密")
-                            QMessageBox.warning(self, '错误', '卡密已过期，请更换有效卡密')
-                    except ValueError:
-                        self.log(f"验证成功: {message}")
-                        self.is_verified = True
-                        self.start_button.setEnabled(True)
-                        QMessageBox.information(self, '成功', message)
-                        self.save_config()
-                        self.login_button.setText("已验证")
-                        self.login_button.setStyleSheet("QPushButton { background-color: #4CAF50; color: white; font-size: 12px; padding: 8px; }")
-                        self.key_input.setEnabled(False)
+                            
+                            QMessageBox.information(self, '成功', message)
+                    else:
+                        self.log(f"验证失败: {message}")
+                        QMessageBox.warning(self, '错误', message)
                 else:
-                    self.log(f"验证失败: {message}")
-                    QMessageBox.warning(self, '错误', message)
-            else:
-                error_msg = response.json().get('message', '未知错误')
-                self.log(f"服务器错误: {error_msg}")
-                QMessageBox.warning(self, '错误', f'服务器错误: {error_msg}')
-        except requests.exceptions.RequestException as e:
-            self.log(f"网络连接失败: {e}")
-            QMessageBox.critical(self, '错误', f'网络连接失败: {e}')
+                    error_msg = f"服务器返回错误: HTTP {response.status_code}"
+                    self.log(error_msg)
+                    QMessageBox.critical(self, '错误', error_msg)
+                    
+            except requests.exceptions.RequestException as e:
+                error_msg = f"连接服务器失败: {str(e)}"
+                self.log(error_msg)
+                QMessageBox.critical(self, '错误', error_msg)
+            except Exception as e:
+                error_msg = f"验证过程发生错误: {str(e)}"
+                self.log(error_msg)
+                QMessageBox.critical(self, '错误', error_msg)
+                
         except Exception as e:
-            self.log(f"验证过程中发生错误: {e}")
-            QMessageBox.critical(self, '错误', f'验证过程中发生错误: {e}')
+            print(f"verify_key 发生严重错误: {e}")
+            import traceback
+            traceback.print_exc()
         finally:
-            self.login_button.setEnabled(True)
-            if not self.is_verified:
-                self.login_button.setText("登录验证")
+            # 确保按钮状态恢复
+            try:
+                if not self.is_verified:
+                    self.login_button.setEnabled(True)
+                    self.login_button.setText("登录验证")
+            except:
+                pass
 
     def start_automation(self):
         """开始自动化"""
@@ -564,52 +657,73 @@ class GameAutomationWindow(QWidget):
             QMessageBox.critical(self, "错误", f"启动自动化失败: {str(e)}")
     
     def start_yaoqi_automation(self, total_roles, input_controller):
-        """启动妖气追踪自动化"""
+        """启动妖气追踪自动化 - 使用单例模式"""
         try:
-            # 导入新的妖气追踪模块
+            self.log("正在导入妖气追踪模块...")
             from yaoqi import YaoqiAutomator
+            self.log("妖气追踪模块导入成功")
             
+            self.log("正在初始化妖气追踪自动化器...")
+            # 不传入YOLO模型，让YaoqiAutomator使用全局单例
             self.yaoqi_automator = YaoqiAutomator(input_controller=input_controller)
+            self.log("妖气追踪自动化器初始化成功")
             
-            # 在新线程中运行
+            self.log("正在启动妖气追踪线程...")
             self.automation_thread = threading.Thread(
                 target=self.yaoqi_automator.run_automation,
                 args=(self.stop_event, total_roles, self.log),
                 daemon=True
             )
             self.automation_thread.start()
-            
+            self.log("妖气追踪线程启动成功")
+        
         except Exception as e:
             self.log(f"启动妖气追踪自动化失败: {str(e)}")
+            import traceback
+            self.log(f"详细错误: {traceback.format_exc()}")
             raise
-    
+
     def start_shenyuan_automation(self, total_roles, input_controller):
-        """启动深渊地图自动化"""
+        """启动深渊地图自动化 - 使用单例模式"""
         try:
-            # 导入新的深渊地图模块
+            self.log("正在导入深渊地图模块...")
             from shenyuan import ShenyuanAutomator
+            self.log("深渊地图模块导入成功")
             
+            self.log("正在初始化深渊地图自动化器...")
+            # 不传入YOLO模型，让ShenyuanAutomator使用全局单例
             self.shenyuan_automator = ShenyuanAutomator(input_controller=input_controller)
             
-            # 在新线程中运行
+            # 设置自动加血选项
+            auto_heal_enabled = self.auto_heal_checkbox.isChecked()
+            self.shenyuan_automator.set_auto_heal(auto_heal_enabled)
+            self.log(f"自动加血设置: {'开启' if auto_heal_enabled else '关闭'}")
+            
+            self.log("深渊地图自动化器初始化成功")
+            
+            self.log("正在启动深渊地图线程...")
             self.automation_thread = threading.Thread(
                 target=self.shenyuan_automator.run_automation,
-                args=(self.stop_event, self.log),
+                args=(self.stop_event, total_roles, self.log),
                 daemon=True
             )
             self.automation_thread.start()
-            
+            self.log("深渊地图线程启动成功")
+        
         except Exception as e:
             self.log(f"启动深渊地图自动化失败: {str(e)}")
+            import traceback
+            self.log(f"详细错误: {traceback.format_exc()}")
             raise
-    
+
     def stop_automation(self):
-        """停止自动化"""
+        """停止自动化 - 改进版本"""
         try:
             self.log("正在停止自动化...")
             
             # 设置停止事件
-            self.stop_event.set()
+            if hasattr(self, 'stop_event'):
+                self.stop_event.set()
             
             # 等待线程结束
             if self.automation_thread and self.automation_thread.is_alive():
@@ -623,6 +737,8 @@ class GameAutomationWindow(QWidget):
                 self.log("单例实例已清理")
             except ImportError:
                 pass  # 如果没有单例管理器，继续正常运行
+            except Exception as e:
+                self.log(f"清理单例实例时出错: {e}")
                 
             self.log("自动化已停止")
             
@@ -643,18 +759,22 @@ class GameAutomationWindow(QWidget):
             self.start_detection()
     
     def start_detection(self):
-        """开始实时检测"""
+        """开始实时检测 - 重新启用功能"""
         try:
-            self.detection_thread = DetectionThread()
-            self.detection_thread.frame_ready.connect(self.update_detection_display)
-            self.detection_thread.start()
-            
-            self.detection_button.setText("停止实时检测")
-            self.detection_button.setStyleSheet("QPushButton { background-color: #ff9800; color: white; font-size: 14px; padding: 10px; }")
-            self.log("实时检测已开始")
-            
+            if self.detection_thread and self.detection_thread.isRunning():
+                self.stop_detection()
+            else:
+                self.detection_thread = DetectionThread()
+                self.detection_thread.frame_ready.connect(self.update_detection_display)
+                self.detection_thread.start()
+                
+                self.detection_button.setText("停止实时检测")
+                self.detection_button.setStyleSheet("QPushButton { background-color: #ff9800; color: white; font-size: 14px; padding: 10px; }")
+                self.log("实时检测已开始")
+                
         except Exception as e:
             self.log(f"启动实时检测失败: {str(e)}")
+            QMessageBox.critical(self, "错误", f"启动实时检测失败: {str(e)}")
     
     def stop_detection(self):
         """停止实时检测"""
@@ -687,16 +807,15 @@ class GameAutomationWindow(QWidget):
             print(f"更新检测显示时出错: {e}")
     
     def update_status(self):
-        """更新状态信息"""
+        """更新状态 - 修复崩溃问题"""
         try:
-            # 更新当前角色信息
-            if hasattr(self, 'yaoqi_automator') and self.yaoqi_automator:
-                current_role = getattr(self.yaoqi_automator, 'current_role', 0)
-                total_roles = getattr(self.yaoqi_automator, 'total_roles', 1)
-                self.current_role_label.setText(f"当前角色: {current_role + 1}/{total_roles}")
-                
+            # 暂时禁用窗口状态检查，避免崩溃
+            # TODO: 修复 window_manager 的内存访问问题
+            pass
+        
         except Exception as e:
-            pass  # 静默处理状态更新错误
+            print(f"update_status 错误: {e}")
+            # 不要让定时器错误导致程序崩溃
     
     def check_game_window_on_startup(self):
         """启动时检查游戏窗口"""
@@ -755,21 +874,43 @@ class GameAutomationWindow(QWidget):
             self.window_check_button.setText("检查游戏窗口")
     
     def closeEvent(self, event):
-        """窗口关闭事件"""
+        """窗口关闭事件 - 改进版本"""
         try:
+            print("开始关闭程序...")
+            
+            # 停止定时器
+            if hasattr(self, 'timer'):
+                self.timer.stop()
+                print("定时器已停止")
+            
             # 停止所有运行中的线程
             self.stop_automation()
             self.stop_detection()
             
-            # 等待线程结束
+            # 等待线程结束，设置超时
             if self.automation_thread and self.automation_thread.is_alive():
+                print("等待自动化线程结束...")
                 self.automation_thread.join(timeout=3)
-                
+                if self.automation_thread.is_alive():
+                    print("自动化线程未能正常结束")
+                    
             if self.detection_thread and self.detection_thread.isRunning():
+                print("等待检测线程结束...")
                 self.detection_thread.wait(3000)
-                
-            event.accept()
+                if self.detection_thread.isRunning():
+                    print("检测线程未能正常结束")
             
+            # 清理资源
+            try:
+                import gc
+                gc.collect()
+                print("垃圾回收完成")
+            except:
+                pass
+            
+            print("程序关闭完成")
+            event.accept()
+        
         except Exception as e:
             print(f"关闭窗口时出错: {e}")
             event.accept()
@@ -777,38 +918,437 @@ class GameAutomationWindow(QWidget):
 
 
 class DetectionThread(QThread):
-    """实时检测线程"""
+    """实时检测线程 - 优化版本"""
     
     frame_ready = pyqtSignal(np.ndarray)
     
     def __init__(self):
         super().__init__()
         self.running = False
-        self.show_connections = True  # 控制是否显示连线
+        self.show_connections = True
+        # 小地图检测参数
+        self.MAP_X1, self.MAP_Y1, self.MAP_X2, self.MAP_Y2 = 929, 53, 1059, 108
+        
+        # 技能检测参数 - 从shenyuan.py移植
+        self.SKILL_AREA_X1, self.SKILL_AREA_Y1 = 434, 534  # 技能栏左上角
+        self.SKILL_AREA_X2, self.SKILL_AREA_Y2 = 619, 593  # 技能栏右下角
+        self.skill_keys = ['a', 's', 'd', 'f', 'g', 'h', 'q', 'w', 'e', 'r', 't', 'y']
+    
+    def detect_minimap_realtime(self, frame):
+        """实时小地图检测和可视化 - 使用精确的BGR颜色检测"""
+        try:
+            roi = frame[self.MAP_Y1:self.MAP_Y2, self.MAP_X1:self.MAP_X2]
+            
+            if roi.size == 0 or np.mean(roi) < 10:
+                print("警告：小地图ROI无效或黑屏，跳过检测")
+                return frame, None, {}, None
+            
+            # 网格划分
+            grid_height = (self.MAP_Y2 - self.MAP_Y1) // 3
+            grid_width = (self.MAP_X2 - self.MAP_X1) // 7
+            door_states = {}
+            character_grid = None
+            boss_grid = None
+            
+            # 精确的BGR颜色定义 - 基于你的算法
+            target_bgr = np.array([17, 135, 94])  # 门开启的BGR颜色
+            bgr_tolerance = 20
+            lower_bgr = np.clip(target_bgr - bgr_tolerance, 0, 255)
+            upper_bgr = np.clip(target_bgr + bgr_tolerance, 0, 255)
+            
+            boss_bgr = np.array([2, 80, 232])  # Boss的BGR颜色
+            boss_tolerance = 30
+            lower_boss_bgr = np.clip(boss_bgr - boss_tolerance, 0, 255)
+            upper_boss_bgr = np.clip(boss_bgr + boss_tolerance, 0, 255)
+            
+            # 角色检测 - 使用HSV蓝色检测
+            hsv_roi = cv2.cvtColor(roi, cv2.COLOR_BGR2HSV)
+            lower_blue = np.array([90, 150, 50])
+            upper_blue = np.array([130, 255, 255])
+            blue_mask = cv2.inRange(hsv_roi, lower_blue, upper_blue)
+            
+            # 遍历每个网格
+            for row in range(3):
+                for col in range(7):
+                    x = col * grid_width
+                    y = row * grid_height
+                    grid_name = f"{row + 1}-{col + 1}"
+                    
+                    # 网格检测区域（排除边缘2像素）
+                    detect_x_start = x + 2
+                    detect_y_start = y + 2
+                    detect_x_end = x + grid_width - 2
+                    detect_y_end = y + grid_height - 2
+                    
+                    # 角色检测 - 查找6x10的蓝色矩形
+                    patch_blue_mask = blue_mask[detect_y_start:detect_y_end, detect_x_start:detect_x_end]
+                    contours, _ = cv2.findContours(patch_blue_mask, cv2.RETR_EXTERNAL, cv2.CHAIN_APPROX_SIMPLE)
+                    for contour in contours:
+                        bx, by, bw, bh = cv2.boundingRect(contour)
+                        if bw == 6 and bh == 10:  # 精确匹配角色尺寸
+                            character_grid = grid_name
+                            break
+                    
+                    # Boss检测 - 查找特定尺寸的橙色区域
+                    grid_patch = roi[detect_y_start:detect_y_end, detect_x_start:detect_x_end]
+                    boss_mask = cv2.inRange(grid_patch, lower_boss_bgr, upper_boss_bgr)
+                    contours, _ = cv2.findContours(boss_mask, cv2.RETR_EXTERNAL, cv2.CHAIN_APPROX_SIMPLE)
+                    for contour in contours:
+                        bx, by, bw, bh = cv2.boundingRect(contour)
+                        if 8 <= bw <= 12 and 8 <= bh <= 12:  # Boss尺寸范围
+                            boss_grid = grid_name
+                            break
+                    
+                    # 门状态检测 - 使用精确的BGR颜色
+                    door_mask = cv2.inRange(grid_patch, lower_bgr, upper_bgr)
+                    door_open = np.sum(door_mask) > 100  # 门开启的像素阈值
+                    
+                    if door_open:
+                        door_states[grid_name] = 'open'
+                    else:
+                        door_states[grid_name] = 'closed'
+            
+            # 绘制可视化
+            frame = self.draw_minimap_viz_advanced(frame, character_grid, door_states, boss_grid)
+            
+            return frame, character_grid, door_states, boss_grid
+            
+        except Exception as e:
+            print(f"实时小地图检测错误: {e}")
+            return frame, None, {}, None
+    
+    def draw_minimap_viz(self, frame, character_grid, door_states, boss_grid):
+        """绘制小地图可视化到实时检测窗口"""
+        try:
+            # 提取小地图区域
+            minimap_roi = frame[self.MAP_Y1:self.MAP_Y2, self.MAP_X1:self.MAP_X2].copy()
+            
+            # 网格划分参数
+            grid_height = (self.MAP_Y2 - self.MAP_Y1) // 3
+            grid_width = (self.MAP_X2 - self.MAP_X1) // 7
+            
+            # 绘制网格线
+            for row in range(1, 3):
+                y = row * grid_height
+                cv2.line(minimap_roi, (0, y), (minimap_roi.shape[1], y), (255, 255, 255), 1)
+            
+            for col in range(1, 7):
+                x = col * grid_width
+                cv2.line(minimap_roi, (x, 0), (x, minimap_roi.shape[0]), (255, 255, 255), 1)
+            
+            # 绘制门状态
+            for position, state in door_states.items():
+                try:
+                    row, col = map(int, position.split('-'))
+                    if 1 <= row <= 3 and 1 <= col <= 7:
+                        center_x = (col - 1) * grid_width + grid_width // 2
+                        center_y = (row - 1) * grid_height + grid_height // 2
+                        
+                        if state == "open":
+                            color = (0, 255, 0)  # 绿色表示开启
+                            cv2.circle(minimap_roi, (center_x, center_y), 6, color, 2)
+                            cv2.putText(minimap_roi, "O", (center_x-3, center_y+3), 
+                                      cv2.FONT_HERSHEY_SIMPLEX, 0.3, color, 1)
+                        else:
+                            color = (0, 0, 255)  # 红色表示关闭
+                            cv2.circle(minimap_roi, (center_x, center_y), 6, color, 2)
+                            cv2.putText(minimap_roi, "X", (center_x-3, center_y+3), 
+                                      cv2.FONT_HERSHEY_SIMPLEX, 0.3, color, 1)
+                except:
+                    continue
+            
+            # 绘制角色位置
+            if character_grid:
+                try:
+                    row, col = map(int, character_grid.split('-'))
+                    if 1 <= row <= 3 and 1 <= col <= 7:
+                        center_x = (col - 1) * grid_width + grid_width // 2
+                        center_y = (row - 1) * grid_height + grid_height // 2
+                        cv2.circle(minimap_roi, (center_x, center_y), 4, (255, 0, 0), -1)  # 蓝色实心圆
+                        cv2.putText(minimap_roi, "P", (center_x-3, center_y+3), 
+                                  cv2.FONT_HERSHEY_SIMPLEX, 0.3, (255, 255, 255), 1)
+                except:
+                    pass
+            
+            # 绘制Boss位置
+            if boss_grid:
+                try:
+                    row, col = map(int, boss_grid.split('-'))
+                    if 1 <= row <= 3 and 1 <= col <= 7:
+                        center_x = (col - 1) * grid_width + grid_width // 2
+                        center_y = (row - 1) * grid_height + grid_height // 2
+                        cv2.circle(minimap_roi, (center_x, center_y), 8, (0, 0, 255), 2)  # 红色大圆
+                        cv2.putText(minimap_roi, "B", (center_x-3, center_y+3), 
+                                  cv2.FONT_HERSHEY_SIMPLEX, 0.3, (0, 0, 255), 1)
+                except:
+                    pass
+            
+            # 将绘制好的小地图放回原图
+            frame[self.MAP_Y1:self.MAP_Y2, self.MAP_X1:self.MAP_X2] = minimap_roi
+            
+            # 绘制小地图边框
+            cv2.rectangle(frame, (self.MAP_X1, self.MAP_Y1), (self.MAP_X2, self.MAP_Y2), (0, 255, 255), 2)
+            
+            # 添加标题和状态信息
+            cv2.putText(frame, "Minimap Analysis", (self.MAP_X1, self.MAP_Y1-5), 
+                       cv2.FONT_HERSHEY_SIMPLEX, 0.4, (0, 255, 255), 1)
+            
+            # 显示检测状态信息
+            info_y = self.MAP_Y2 + 20
+            if character_grid:
+                cv2.putText(frame, f"Player: {character_grid}", (self.MAP_X1, info_y), 
+                           cv2.FONT_HERSHEY_SIMPLEX, 0.4, (255, 0, 0), 1)
+                info_y += 15
+            
+            if boss_grid:
+                cv2.putText(frame, f"Boss: {boss_grid}", (self.MAP_X1, info_y), 
+                           cv2.FONT_HERSHEY_SIMPLEX, 0.4, (0, 0, 255), 1)
+                info_y += 15
+            
+            open_doors = [k for k, v in door_states.items() if v == "open"]
+            if open_doors:
+                door_text = f"Open doors: {', '.join(open_doors[:3])}"  # 只显示前3个
+                cv2.putText(frame, door_text, (self.MAP_X1, info_y), 
+                           cv2.FONT_HERSHEY_SIMPLEX, 0.4, (0, 255, 0), 1)
+            
+            return frame
+            
+        except Exception as e:
+            print(f"小地图可视化绘制错误: {e}")
+            return frame
+    
+    def draw_minimap_viz_advanced(self, frame, character_grid, door_states, boss_grid):
+        """高级小地图可视化 - 完全按照你的绘制风格"""
+        try:
+            # 提取小地图区域并创建调试版本
+            roi = frame[self.MAP_Y1:self.MAP_Y2, self.MAP_X1:self.MAP_X2]
+            debug_roi = roi.copy()
+            
+            # 网格划分参数
+            grid_height = (self.MAP_Y2 - self.MAP_Y1) // 3
+            grid_width = (self.MAP_X2 - self.MAP_X1) // 7
+            
+            # 绘制每个网格
+            for row in range(3):
+                for col in range(7):
+                    x = col * grid_width
+                    y = row * grid_height
+                    grid_name = f"{row + 1}-{col + 1}"
+                    
+                    # 网格检测区域（排除边缘2像素）
+                    detect_x_start = x + 2
+                    detect_y_start = y + 2
+                    detect_x_end = x + grid_width - 2
+                    detect_y_end = y + grid_height - 2
+                    
+                    # 根据状态填充网格背景色
+                    if grid_name == character_grid:
+                        # 角色位置 - 蓝色填充
+                        cv2.rectangle(debug_roi, (detect_x_start, detect_y_start), 
+                                    (detect_x_end, detect_y_end), (255, 0, 0), -1)
+                        cv2.putText(debug_roi, "Player", (detect_x_start, detect_y_start - 5), 
+                                  cv2.FONT_HERSHEY_SIMPLEX, 0.3, (255, 255, 255), 1)
+                    elif grid_name == boss_grid:
+                        # Boss位置 - 黄色填充
+                        cv2.rectangle(debug_roi, (detect_x_start, detect_y_start), 
+                                    (detect_x_end, detect_y_end), (0, 255, 255), -1)
+                        cv2.putText(debug_roi, "Boss", (detect_x_start, detect_y_start - 5), 
+                                  cv2.FONT_HERSHEY_SIMPLEX, 0.3, (255, 255, 255), 1)
+                    elif door_states.get(grid_name) == 'open':
+                        # 门开启 - 绿色填充
+                        cv2.rectangle(debug_roi, (detect_x_start, detect_y_start), 
+                                    (detect_x_end, detect_y_end), (0, 255, 0), -1)
+                        cv2.putText(debug_roi, "Open", (detect_x_start, detect_y_start - 5), 
+                                  cv2.FONT_HERSHEY_SIMPLEX, 0.3, (255, 255, 255), 1)
+                    else:
+                        # 门关闭 - 红色填充
+                        cv2.rectangle(debug_roi, (detect_x_start, detect_y_start), 
+                                    (detect_x_end, detect_y_end), (0, 0, 255), -1)
+                    
+                    # 绘制网格边框 - 黄色线条
+                    cv2.rectangle(debug_roi, (x, y), (x + grid_width, y + grid_height), 
+                                (255, 255, 0), 1)
+                    
+                    # 绘制网格标签
+                    cv2.putText(debug_roi, grid_name, (x + 5, y + 15), 
+                              cv2.FONT_HERSHEY_SIMPLEX, 0.3, (255, 255, 255), 1)
+            
+            # 将调试绘制的小地图放回原图
+            frame[self.MAP_Y1:self.MAP_Y2, self.MAP_X1:self.MAP_X2] = debug_roi
+            
+            # 绘制小地图外边框
+            cv2.rectangle(frame, (self.MAP_X1, self.MAP_Y1), (self.MAP_X2, self.MAP_Y2), 
+                         (0, 255, 255), 2)
+            
+            # 添加标题
+            cv2.putText(frame, "Minimap Debug View", (self.MAP_X1, self.MAP_Y1-5), 
+                       cv2.FONT_HERSHEY_SIMPLEX, 0.4, (0, 255, 255), 1)
+            
+            # 在小地图下方显示详细状态信息
+            info_y = self.MAP_Y2 + 15
+            if character_grid:
+                cv2.putText(frame, f"Player Grid: {character_grid}", 
+                           (self.MAP_X1, info_y), cv2.FONT_HERSHEY_SIMPLEX, 0.4, (255, 0, 0), 1)
+                info_y += 15
+            
+            if boss_grid:
+                cv2.putText(frame, f"Boss Grid: {boss_grid}", 
+                           (self.MAP_X1, info_y), cv2.FONT_HERSHEY_SIMPLEX, 0.4, (0, 255, 255), 1)
+                info_y += 15
+            
+            # 显示开启的门
+            open_doors = [k for k, v in door_states.items() if v == "open"]
+            if open_doors:
+                door_text = f"Open Doors: {', '.join(open_doors)}"
+                cv2.putText(frame, door_text, (self.MAP_X1, info_y), 
+                           cv2.FONT_HERSHEY_SIMPLEX, 0.4, (0, 255, 0), 1)
+                info_y += 15
+            
+            # 显示关闭的门数量
+            closed_doors = [k for k, v in door_states.items() if v == "closed"]
+            if closed_doors:
+                cv2.putText(frame, f"Closed Doors: {len(closed_doors)}", 
+                           (self.MAP_X1, info_y), cv2.FONT_HERSHEY_SIMPLEX, 0.4, (0, 0, 255), 1)
+            
+            return frame
+            
+        except Exception as e:
+            print(f"高级小地图可视化绘制错误: {e}")
+            return frame
+    
+    def _get_skill_key_regions(self):
+        """获取技能键位区域坐标 - 从shenyuan.py移植"""
+        regions = {}
+        
+        skill_width = (self.SKILL_AREA_X2 - self.SKILL_AREA_X1) // 6
+        skill_height = (self.SKILL_AREA_Y2 - self.SKILL_AREA_Y1) // 2
+        
+        # 第一行: q, w, e, r, t, y
+        first_row_keys = ['q', 'w', 'e', 'r', 't', 'y']
+        for i, key in enumerate(first_row_keys):
+            x1 = self.SKILL_AREA_X1 + i * skill_width + 1
+            y1 = self.SKILL_AREA_Y1 + 1
+            x2 = x1 + skill_width - 2
+            y2 = y1 + skill_height - 2
+            regions[key] = (x1, y1, x2, y2)
+        
+        # 第二行: a, s, d, f, g, h
+        second_row_keys = ['a', 's', 'd', 'f', 'g', 'h']
+        for i, key in enumerate(second_row_keys):
+            x1 = self.SKILL_AREA_X1 + i * skill_width + 1
+            y1 = self.SKILL_AREA_Y1 + skill_height + 1
+            x2 = x1 + skill_width - 2
+            y2 = y1 + skill_height - 2
+            regions[key] = (x1, y1, x2, y2)
+        
+        return regions
+    
+    def _is_skill_available(self, frame, region, target_color=(0, 255, 255), tolerance=50):
+        """检查技能是否可用 - 检测黄色（BGR格式）"""
+        try:
+            x1, y1, x2, y2 = region
+            if x1 >= x2 or y1 >= y2 or x1 < 0 or y1 < 0:
+                return False
+            
+            skill_patch = frame[y1:y2, x1:x2]
+            if skill_patch.size == 0:
+                return False
+            
+            # 使用黄色检测 - BGR格式中黄色大约是(0, 255, 255)
+            # 设置黄色范围：低蓝色，高绿色，高红色
+            lower_yellow = np.array([0, 200, 200], dtype=np.uint8)
+            upper_yellow = np.array([100, 255, 255], dtype=np.uint8)
+            
+            mask = cv2.inRange(skill_patch, lower_yellow, upper_yellow)
+            return cv2.countNonZero(mask) > 5
+        except Exception:
+            return False
+    
+    def get_available_skills(self, frame):
+        """获取当前可用技能列表 - 从shenyuan.py移植"""
+        try:
+            regions = self._get_skill_key_regions()
+            available_skills = []
+            
+            for key in self.skill_keys:
+                if key in regions and self._is_skill_available(frame, regions[key]):
+                    available_skills.append(key)
+            
+            return available_skills
+        except Exception:
+            return []
+    
+    def draw_skill_status_overlay(self, frame):
+        """在帧上绘制技能状态标注"""
+        try:
+            # 获取可用技能
+            available_skills = self.get_available_skills(frame)
+            regions = self._get_skill_key_regions()
+            
+            # 绘制技能框和状态
+            for key in self.skill_keys:
+                if key in regions:
+                    x1, y1, x2, y2 = regions[key]
+                    
+                    # 根据技能可用性设置颜色
+                    if key in available_skills:
+                        color = (0, 255, 0)  # 绿色可用
+                        thickness = 2
+                        status = "可用"
+                    else:
+                        color = (0, 0, 255)  # 红色冷却
+                        thickness = 1
+                        status = "冷却"
+                    
+                    # 绘制技能框
+                    cv2.rectangle(frame, (x1, y1), (x2, y2), color, thickness)
+                    
+                    # 在技能框中心显示键位和状态
+                    center_x = (x1 + x2) // 2
+                    center_y = (y1 + y2) // 2
+                    
+                    # 显示键位字母
+                    cv2.putText(frame, key.upper(), (center_x - 5, center_y - 5), 
+                              cv2.FONT_HERSHEY_SIMPLEX, 0.4, color, 1)
+                    
+                    # 显示状态（小字）
+                    cv2.putText(frame, status, (center_x - 8, center_y + 8), 
+                              cv2.FONT_HERSHEY_SIMPLEX, 0.25, color, 1)
+            
+            # 在左上角显示技能统计
+            total_skills = len(self.skill_keys)
+            available_count = len(available_skills)
+            
+            cv2.putText(frame, f"技能状态: {available_count}/{total_skills} 可用", 
+                       (10, 30), cv2.FONT_HERSHEY_SIMPLEX, 0.7, (255, 255, 0), 2)
+            
+            # 显示可用技能列表
+            if available_skills:
+                skills_text = "可用: " + ", ".join([k.upper() for k in available_skills])
+                cv2.putText(frame, skills_text, (10, 55), 
+                           cv2.FONT_HERSHEY_SIMPLEX, 0.5, (0, 255, 0), 1)
+            
+        except Exception as e:
+            print(f"技能状态绘制错误: {e}")
+    
+    def stop(self):
+        """停止检测线程"""
+        self.running = False
         
     def run(self):
-        """运行检测线程 - 优化版本"""
+        """运行检测线程 - 稳定版本"""
         self.running = True
         error_count = 0
-        max_errors = 5
+        max_errors = 3
         
         try:
-            # 延迟导入YOLO和相关模块
-            from ultralytics import YOLO
-            from actions import YaoqiAttacker
+            # 使用全局单例YOLO模型
+            from singletons import get_yolo_model
+            model = get_yolo_model()
             
-            # 加载模型（使用CPU模式提高稳定性）
-            model = YOLO('models/best.pt')
-            # 优化YOLO设置，减少资源占用
-            model.overrides['verbose'] = False
-            model.overrides['max_det'] = 20  # 进一步降低最大检测数量
-            model.overrides['device'] = 'cpu'  # 强制使用CPU模式
-            
-            # 小地图区域配置
-            MAP_X1, MAP_Y1, MAP_X2, MAP_Y2 = 929, 53, 1059, 108
-            
-            # 只初始化攻击器用于基本检测，移除复杂的小地图检测
-            attacker = YaoqiAttacker(yolo_model=model)
+            if model is None:
+                print("无法获取YOLO模型，实时检测停止")
+                return
             
             with mss.mss() as sct:
                 region = {'left': 0, 'top': 0, 'width': 1067, 'height': 600}
@@ -820,259 +1360,66 @@ class DetectionThread(QThread):
                         frame = cv2.cvtColor(frame, cv2.COLOR_BGRA2BGR)
                         frame_rgb = cv2.cvtColor(frame, cv2.COLOR_BGR2RGB)
                         
-                        # 使用YOLO检测怪物和角色
-                        monsters = attacker.detect_monsters(frame_rgb)
-                        character_x, character_y = attacker.get_positions(frame_rgb)
+                        # 使用YOLO检测
+                        results = model.predict(frame_rgb, verbose=False)
                         
-                        # 检测chenghao位置和door位置
-                        chenghao_box = None
-                        doors = []
+                        # 在帧上绘制检测结果
+                        for result in results:
+                            for box in result.boxes:
+                                cls_id = int(box.cls)
+                                if cls_id in result.names:
+                                    cls_name = result.names[cls_id]
+                                    x1, y1, x2, y2 = map(int, box.xyxy[0])
+                                    confidence = float(box.conf)
+                                    
+                                    # 设置不同类别的颜色
+                                    if cls_name == 'monster':
+                                        color = (255, 255, 0)  # 黄色
+                                    elif cls_name == 'boss':
+                                        color = (255, 0, 0)    # 红色
+                                    elif cls_name == 'chenghao':
+                                        color = (0, 255, 0)    # 绿色
+                                    else:
+                                        color = (255, 255, 255) # 白色
+                                    
+                                    # 绘制边界框
+                                    cv2.rectangle(frame, (x1, y1), (x2, y2), color, 2)
+                                    cv2.putText(frame, f"{cls_name}: {confidence:.2f}", 
+                                              (x1, y1 - 10), cv2.FONT_HERSHEY_SIMPLEX, 
+                                              0.5, color, 2)
+                        
+                        # 添加小地图检测和可视化
                         try:
-                            if model is not None:
-                                results = model.predict(frame_rgb, verbose=False)
-                                for result in results:
-                                    for box in result.boxes:
-                                        cls_id = int(box.cls)
-                                        if cls_id in result.names:
-                                            cls_name = result.names[cls_id]
-                                            if cls_name == 'chenghao':
-                                                chenghao_box = list(map(int, box.xyxy[0]))
-                                                # 调整chenghao边界框的y轴坐标
-                                                chenghao_box[1] += 80  # y1
-                                                chenghao_box[3] += 80  # y2
-                                            elif cls_name == 'door':
-                                                door_box = list(map(int, box.xyxy[0]))
-                                                door_center_x = door_box[0] + (door_box[2] - door_box[0]) // 2
-                                                door_center_y = door_box[1] + (door_box[3] - door_box[1]) // 2
-                                                doors.append({
-                                                    'bbox': door_box,
-                                                    'x': door_center_x,
-                                                    'y': door_center_y
-                                                })
-                        except Exception:
-                            pass
+                            frame, char_grid, door_states, boss_grid = self.detect_minimap_realtime(frame)
+                        except Exception as minimap_e:
+                            print(f"小地图检测错误: {minimap_e}")
                         
-                        # 简化检测，移除小地图高级检测避免冲突
-                        character_grid, door_states, boss_grid = None, {}, None
-                        
-                        # 绘制怪物检测结果并添加连线
-                        for monster in monsters:
-                            try:
-                                x1, y1, x2, y2 = monster['bbox']
-                                monster_center_x = monster['x']
-                                monster_center_y = monster['y']
-                                color = (0, 0, 255) if monster['type'] == 'boss' else (0, 255, 0)  # Boss红色，小怪绿色
-                                
-                                # 绘制怪物检测框
-                                cv2.rectangle(frame, (x1, y1), (x2, y2), color, 2)
-                                cv2.putText(frame, monster['type'], (x1, y1-10), cv2.FONT_HERSHEY_SIMPLEX, 0.5, color, 2)
-                                
-                                # 如果检测到chenghao且启用连线显示，绘制连线
-                                if self.show_connections and chenghao_box is not None and character_x is not None and character_y is not None:
-                                    # 计算连线颜色（根据怪物类型）
-                                    line_color = (0, 0, 255) if monster['type'] == 'boss' else (0, 255, 0)
-                                    line_thickness = 3 if monster['type'] == 'boss' else 2  # Boss连线更粗
-                                    
-                                    # 绘制从chenghao到怪物的连线
-                                    cv2.line(frame, (character_x, character_y), (monster_center_x, monster_center_y), line_color, line_thickness)
-                                    
-                                    # 只在距离较远时显示距离信息（减少文字渲染）
-                                    distance = ((character_x - monster_center_x)**2 + (character_y - monster_center_y)**2)**0.5
-                                    if distance > 80:  # 只在距离较远时显示
-                                        mid_x = (character_x + monster_center_x) // 2
-                                        mid_y = (character_y + monster_center_y) // 2
-                                        
-                                        # 绘制距离标签（小字体，半透明背景）
-                                        distance_text = f"{int(distance)}"
-                                        text_size = cv2.getTextSize(distance_text, cv2.FONT_HERSHEY_SIMPLEX, 0.35, 1)[0]
-                                        cv2.rectangle(frame, (mid_x - text_size[0]//2 - 1, mid_y - text_size[1] - 1), 
-                                                    (mid_x + text_size[0]//2 + 1, mid_y + 1), (0, 0, 0), -1)
-                                        cv2.putText(frame, distance_text, (mid_x - text_size[0]//2, mid_y), 
-                                                  cv2.FONT_HERSHEY_SIMPLEX, 0.35, line_color, 1)
-                                    
-                            except Exception:
-                                continue  # 跳过有问题的怪物
-                        
-                        # 绘制角色位置
-                        if character_x is not None and character_y is not None:
-                            try:
-                                cv2.circle(frame, (character_x, character_y), 10, (255, 0, 0), 2)
-                                cv2.putText(frame, "Player", (character_x-20, character_y-15), cv2.FONT_HERSHEY_SIMPLEX, 0.5, (255, 0, 0), 2)
-                            except Exception:
-                                pass
-                        
-                        # 绘制chenghao检测框
-                        if chenghao_box is not None:
-                            try:
-                                x1, y1, x2, y2 = chenghao_box
-                                cv2.rectangle(frame, (x1, y1), (x2, y2), (255, 255, 0), 3)  # 黄色框，加粗
-                                cv2.putText(frame, "chenghao", (x1, y1-10), cv2.FONT_HERSHEY_SIMPLEX, 0.6, (255, 255, 0), 2)
-                                
-                                # 在chenghao中心绘制一个十字准星
-                                center_x = (x1 + x2) // 2
-                                center_y = (y1 + y2) // 2
-                                cv2.line(frame, (center_x-5, center_y), (center_x+5, center_y), (255, 255, 0), 2)
-                                cv2.line(frame, (center_x, center_y-5), (center_x, center_y+5), (255, 255, 0), 2)
-                            except Exception:
-                                pass
-                        
-                        # 绘制door检测结果并添加连线
-                        for door in doors:
-                            try:
-                                door_box = door['bbox']
-                                x1, y1, x2, y2 = door_box
-                                door_center_x = door['x']
-                                door_center_y = door['y']
-                                
-                                # 绘制door检测框（紫色）
-                                cv2.rectangle(frame, (x1, y1), (x2, y2), (255, 0, 255), 2)
-                                cv2.putText(frame, "door", (x1, y1-10), cv2.FONT_HERSHEY_SIMPLEX, 0.5, (255, 0, 255), 2)
-                                
-                                # 如果棆测到chenghao且启用连线显示，绘制连线
-                                if self.show_connections and chenghao_box is not None and character_x is not None and character_y is not None:
-                                    # 绘制从chenghao到door的连线（紫色虚线）
-                                    self.draw_dotted_line(frame, (character_x, character_y), (door_center_x, door_center_y), (255, 0, 255), 2)
-                                    
-                                    # 只在距离较远时显示距离信息
-                                    distance = ((character_x - door_center_x)**2 + (character_y - door_center_y)**2)**0.5
-                                    if distance > 60:  # door的距离阈值较小一些
-                                        mid_x = (character_x + door_center_x) // 2
-                                        mid_y = (character_y + door_center_y) // 2
-                                        
-                                        # 绘制距离标签（紫色背景）
-                                        distance_text = f"{int(distance)}"
-                                        text_size = cv2.getTextSize(distance_text, cv2.FONT_HERSHEY_SIMPLEX, 0.35, 1)[0]
-                                        cv2.rectangle(frame, (mid_x - text_size[0]//2 - 1, mid_y - text_size[1] - 1), 
-                                                    (mid_x + text_size[0]//2 + 1, mid_y + 1), (128, 0, 128), -1)
-                                        cv2.putText(frame, distance_text, (mid_x - text_size[0]//2, mid_y), 
-                                                  cv2.FONT_HERSHEY_SIMPLEX, 0.35, (255, 255, 255), 1)
-                                    
-                            except Exception:
-                                continue  # 跳过有问题的door
-                        
-                        # 绘制小地图边界和连线区域标识
-                        MAP_X1, MAP_Y1, MAP_X2, MAP_Y2 = 929, 53, 1059, 108
-                        cv2.rectangle(frame, (MAP_X1, MAP_Y1), (MAP_X2, MAP_Y2), (128, 128, 128), 1)
-                        cv2.putText(frame, "MiniMap", (MAP_X1, MAP_Y1-5), cv2.FONT_HERSHEY_SIMPLEX, 0.4, (128, 128, 128), 1)
-                        
-                        # 绘制连线区域标识和控制信息（右上角）
-                        if self.show_connections:
-                            cv2.putText(frame, "Connection Lines: ON", (850, 20), cv2.FONT_HERSHEY_SIMPLEX, 0.5, (0, 255, 0), 1)
-                            cv2.putText(frame, "Green: Monster", (850, 35), cv2.FONT_HERSHEY_SIMPLEX, 0.4, (0, 255, 0), 1)
-                            cv2.putText(frame, "Red: Boss", (850, 50), cv2.FONT_HERSHEY_SIMPLEX, 0.4, (0, 0, 255), 1)
-                            cv2.putText(frame, "Purple: Door (dotted)", (850, 65), cv2.FONT_HERSHEY_SIMPLEX, 0.4, (255, 0, 255), 1)
-                        else:
-                            cv2.putText(frame, "Connection Lines: OFF", (850, 20), cv2.FONT_HERSHEY_SIMPLEX, 0.5, (255, 0, 0), 1)
-                            cv2.putText(frame, "Press 'C' to toggle", (850, 35), cv2.FONT_HERSHEY_SIMPLEX, 0.4, (128, 128, 128), 1)
-                        
-                        # 优化状态信息显示
+                        # 添加技能状态标注
                         try:
-                            # 计算连线数量和状态
-                            connection_count = 0
-                            if self.show_connections and chenghao_box is not None and character_x is not None and character_y is not None:
-                                connection_count = len(monsters) + len(doors)
-                            
-                            # 计算总检测数量
-                            total_targets = len(monsters) + len(doors)
-                            
-                            # 定义状态符号
-                            check_mark = '✓'
-                            cross_mark = '✗'
-                            
-                            status_lines = [
-                                f"Targets: {total_targets} (M:{len(monsters)} D:{len(doors)}) | Character: {'Found' if character_x else 'Missing'}",
-                                f"Connections: {connection_count}/{total_targets} | Lines: {'ON' if self.show_connections else 'OFF'} | FPS: ~7",
-                                f"Chenghao: {check_mark if chenghao_box else cross_mark} | Detection: Running | Mode: Enhanced"
-                            ]
-                            
-                            # 绘制状态信息背景
-                            status_bg_height = len(status_lines) * 25 + 10
-                            cv2.rectangle(frame, (5, 5), (600, status_bg_height), (0, 0, 0), -1)
-                            cv2.rectangle(frame, (5, 5), (600, status_bg_height), (255, 255, 255), 1)
-                            
-                            for i, status_text in enumerate(status_lines):
-                                y_pos = 25 + i * 20
-                                cv2.putText(frame, status_text, (10, y_pos), cv2.FONT_HERSHEY_SIMPLEX, 0.5, (255, 255, 255), 1)
-                        except Exception:
-                            pass
+                            self.draw_skill_status_overlay(frame)
+                        except Exception as skill_e:
+                            print(f"技能状态绘制错误: {skill_e}")
                         
-                        # 发送帧到UI
+                        # 发送帧信号
                         self.frame_ready.emit(frame)
                         
-                        # 重置错误计数
-                        error_count = 0
-                        
-                        # 控制帧率，降低到更稳定的频率
-                        self.msleep(150)  # 约7 FPS，进一步减少资源消耗
+                        # 控制帧率
+                        self.msleep(33)  # 约30FPS
                         
                     except Exception as e:
                         error_count += 1
-                        print(f"检测线程中发生错误 ({error_count}/{max_errors}): {e}")
+                        print(f"检测线程错误 ({error_count}/{max_errors}): {e}")
                         
                         if error_count >= max_errors:
                             print("检测线程错误过多，停止运行")
                             break
                         
-                        # 逐渐增加等待时间
-                        wait_time = min(error_count * 200, 2000)  # 增加等待时间
-                        self.msleep(wait_time)
-                        
-                        # 尝试释放资源
-                        try:
-                            from memory_manager import optimize_memory
-                            optimize_memory()
-                        except ImportError:
-                            import gc
-                            gc.collect()
+                        self.msleep(100)
                         
         except Exception as e:
             print(f"检测线程启动失败: {e}")
         finally:
-            # 清理资源
-            try:
-                from memory_manager import optimize_memory
-                optimize_memory()
-            except ImportError:
-                import gc
-                gc.collect()
-            except:
-                pass
-    
-    def draw_dotted_line(self, img, pt1, pt2, color, thickness=1, gap=10):
-        """绘制虚线"""
-        try:
-            x1, y1 = pt1
-            x2, y2 = pt2
-            
-            # 计算线段长度
-            length = ((x2 - x1)**2 + (y2 - y1)**2)**0.5
-            if length == 0:
-                return
-            
-            # 计算单位向量
-            dx = (x2 - x1) / length
-            dy = (y2 - y1) / length
-            
-            # 绘制虚线段
-            current_pos = 0
-            while current_pos < length:
-                # 绘制线段
-                start_x = int(x1 + dx * current_pos)
-                start_y = int(y1 + dy * current_pos)
-                
-                end_pos = min(current_pos + gap//2, length)
-                end_x = int(x1 + dx * end_pos)
-                end_y = int(y1 + dy * end_pos)
-                
-                cv2.line(img, (start_x, start_y), (end_x, end_y), color, thickness)
-                current_pos += gap
-        except Exception:
-            # 如果虚线绘制失败，使用实线作为后备
-            cv2.line(img, pt1, pt2, color, thickness)
-    
-    def stop(self):
-        """停止检测线程"""
-        self.running = False
+            self.running = False
 
 
 def main():

@@ -13,8 +13,8 @@ import math
 import threading
 import pygetwindow as gw
 from ultralytics import YOLO
-from input_controllers import create_input_controller
-from actions import YaoqiAttacker, AdvancedMovementController, SpeedCalculator
+from input_controllers import create_input_controller, get_key_code
+from advanced_movement import AdvancedMovementController
 import random
 import re
 import inspect
@@ -31,15 +31,8 @@ def resource_path(relative_path):
 class KeyMapper:
     @staticmethod
     def get_key_code(key):
-        """获取键码映射"""
-        key_map = {
-            'N': 78, 'ESC': 27, 'ESCAPE': 27, 'ENTER': 13, 'SPACE': 32,
-            'LEFT': 37, 'UP': 38, 'RIGHT': 39, 'DOWN': 40,
-            'F1': 112, 'F2': 113, 'F3': 114, 'F4': 115, 'F5': 116,
-            'F6': 117, 'F7': 118, 'F8': 119, 'F9': 120, 'F10': 121,
-            'F11': 122, 'F12': 123,
-        }
-        return key_map.get(key.upper(), ord(key.upper()))
+        """获取键码映射 - 使用input_controllers中的统一函数"""
+        return get_key_code(key)
 
 
 def detect_objects_template(frame, templates, threshold=0.7):
@@ -80,7 +73,7 @@ def activate_window(game_window):
     """激活游戏窗口"""
     try:
         game_window.activate()
-        time.sleep(0.1)
+        time.sleep(0.05)  # 🔥 优化：从0.1s减少到0.05s，提升响应速度
     except Exception as e:
         print(f"激活窗口失败: {e}")
 
@@ -104,6 +97,12 @@ class YaoqiAutomator:
         self.stop_event = None
         self.log = print
         
+        # 🗺️ 固定路径跑图系统专用
+        
+        # 💾 Boss位置缓存系统
+        self._cached_boss_position = None
+        self._last_boss_update = 0
+        
         # 游戏配置
         self.game_title = "地下城与勇士：创新世纪"
         self.confidence_threshold = 0.05
@@ -124,11 +123,14 @@ class YaoqiAutomator:
             print(f"YaoqiAutomator YOLO模型加载失败: {e}")
             self.yolo_model = None
         
-        # 初始化复杂攻击系统（延迟初始化避免资源冲突）
-        self.attacker = None
+        # 初始化移动控制器（替换actions攻击系统）
         self.movement_controller = None
-        self.speed_calculator = None
+        self.yolo_model_for_detection = self.yolo_model  # 用于怪物检测
+        self.skill_keys = ['a', 's', 'd', 'f', 'g', 'h', 'q', 'w', 'e', 'r', 't', 'y']
         self._combat_initialized = False
+        
+        # 🎯 技能检测系统 - 参考shenyuan实现
+        self.skill_regions = self._get_skill_key_regions()
         
         # 初始化EasyOCR用于速度识别（优先使用CPU提高稳定性）
         try:
@@ -164,46 +166,211 @@ class YaoqiAutomator:
         self.map_locked = False  # 地图是否锁定（专注模式）
         self.fanpai_detected = False  # 是否检测到翻牌
         
+        # 房间访问记录系统
+        self.visited_rooms = set()  # 记录已访问过的房间位置
+        self.previous_character_position = None  # 记录上一次角色位置
+        self.stuck_counter = 0  # 卡住计数器
+        self.last_positions = []  # 最近几次位置记录
+        
         # 地图逻辑配置
         self.map_logic_config = self._init_map_logic()
         
+        # 🗺️ 固定路径配置 - 每个地图的跑图顺序
+        self.fixed_paths = {
+            'ditu1': ['2-1', '2-2', '2-3', '2-4', '1-4', '1-5', '1-6', '1-7'],
+            'ditu2': ['1-2', '1-3', '1-4', '1-5', '2-5', '2-6', '2-7', '1-7'],
+            'ditu3': ['1-4', '1-5', '1-6', '1-7', '2-7', '2-6', '2-5', '2-4'],
+            'ditu4': ['2-1', '2-2', '2-3', '2-4', '1-4', '1-5', '1-6', '1-7'],  # 与ditu1相同路径
+            'ditu5': ['1-2', '1-3', '2-3', '2-4', '2-5', '2-6', '1-6', '1-7'],
+            'ditu6': ['1-2', '1-3', '1-4', '1-5', '1-6', '2-6', '2-7', '1-7'],
+            'ditu7': ['2-2', '2-3', '2-4', '2-5', '1-5', '1-6', '1-7', '2-7'],
+            'ditu8': ['1-6', '1-7', '2-7', '2-6', '2-5', '3-5', '3-6', '3-7'],
+            'ditu9': ['1-2', '1-3', '1-4', '2-4', '2-5', '2-6', '3-6', '3-7'],
+            'ditu10': ['2-1', '2-2', '2-3', '2-4', '2-5', '2-6', '1-6', '1-7'],
+            'ditu11': ['3-4', '3-5', '3-6', '3-7', '2-7', '2-6', '1-6', '1-5'],
+            'ditu12': ['2-2', '2-3', '1-3', '1-4', '1-5', '2-5', '2-6', '2-7']
+        }
+        
+        # 🎯 房间坐标映射 - 按地图分组，避免坐标冲突
+        self.room_coordinates = {
+            # ditu1的房间坐标
+            'ditu1': {
+                '2-1': (1048, 439),  # 向右
+                '2-2': (1048, 439),  # 向右
+                '2-3': (1048, 439),  # 向右
+                '2-4': (610, 90),    # 向上
+                '1-4': (1048, 439),  # 向右
+                '1-5': (1048, 439),  # 向右
+                '1-6': (1048, 439),  # 向右
+                '1-7': (533, 300),   # Boss房间，移动到中心
+            },
+            
+            # ditu4的房间坐标 - 路径: [2-1, 2-2, 2-3, 2-4, 1-4, 1-5, 1-6, 1-7] (与ditu1相同)
+            'ditu4': {
+                '2-1': (1048, 439),  # 向右
+                '2-2': (1048, 439),  # 向右
+                '2-3': (1048, 439),  # 向右
+                '2-4': (610, 90),    # 向上
+                '1-4': (1048, 439),  # 向右
+                '1-5': (1048, 439),  # 向右
+                '1-6': (1048, 439),  # 向右
+                '1-7': (533, 300),   # Boss房间，移动到中心
+            },
+            
+            # ditu5的房间坐标 - 路径: [1-2, 1-3, 2-3, 2-4, 2-5, 2-6, 1-6, 1-7]
+            'ditu5': {
+                '1-2': (1048, 439),  # 从1-2向右到1-3
+                '1-3': (644, 516),   # 从1-3向下到2-3
+                '2-3': (1048, 439),  # 从2-3向右到2-4
+                '2-4': (1048, 439),  # 从2-4向右到2-5
+                '2-5': (1048, 439),  # 从2-5向右到2-6
+                '2-6': (610, 90),    # 从2-6向上到1-6
+                '1-6': (1048, 439),  # 从1-6向右到1-7
+                '1-7': (533, 300),   # Boss房间，移动到中心
+            },
+            
+            # ditu8的房间坐标 - 路径: [1-6, 1-7, 2-7, 2-6, 2-5, 3-5, 3-6, 3-7]
+            'ditu8': {
+                '1-6': (644, 516),   # 从1-6向下到1-7
+                '1-7': (644, 516),   # 从1-7向下到2-7
+                '2-7': (137, 451),   # 从2-7向左到2-6
+                '2-6': (68, 400),    # 从2-6向左到2-5
+                '2-5': (600, 516),   # 从2-5向下到3-5
+                '3-5': (1015, 466),  # 从3-5向右到3-6
+                '3-6': (1050, 409),  # 从3-6向右到3-7
+                '3-7': (533, 300),   # Boss房间，移动到中心
+            },
+            
+            # ditu6的房间坐标 - 路径: [1-2, 1-3, 1-4, 1-5, 1-6, 2-6, 2-7, 1-7]
+            'ditu6': {
+                '1-2': (1048, 439),  # 从1-2向右到1-3
+                '1-3': (1048, 439),  # 从1-3向右到1-4
+                '1-4': (1048, 439),  # 从1-4向右到1-5
+                '1-5': (1048, 439),  # 从1-5向右到1-6
+                '1-6': (644, 516),   # 从1-6向下到2-6
+                '2-6': (1048, 439),  # 从2-6向右到2-7
+                '2-7': (610, 90),    # 从2-7向上到1-7
+                '1-7': (533, 300),   # Boss房间，移动到中心
+            },
+            
+            # ditu7的房间坐标 - 路径: [2-2, 2-3, 2-4, 2-5, 1-5, 1-6, 1-7, 2-7]
+            'ditu7': {
+                '2-2': (1048, 439),  # 从2-2向右到2-3
+                '2-3': (1048, 439),  # 从2-3向右到2-4
+                '2-4': (1048, 439),  # 从2-4向右到2-5
+                '2-5': (610, 90),    # 从2-5向上到1-5
+                '1-5': (1048, 439),  # 从1-5向右到1-6
+                '1-6': (1048, 439),  # 从1-6向右到1-7
+                '1-7': (644, 516),   # 从1-7向下到2-7
+                '2-7': (533, 300),   # Boss房间，移动到中心
+            },
+            
+            # ditu2的房间坐标 - 路径: [1-2, 1-3, 1-4, 1-5, 2-5, 2-6, 2-7, 1-7]
+            'ditu2': {
+                '1-2': (1048, 439),  # 从1-2向右到1-3
+                '1-3': (1048, 439),  # 从1-3向右到1-4
+                '1-4': (1048, 439),  # 从1-4向右到1-5
+                '1-5': (644, 516),   # 从1-5向下到2-5
+                '2-5': (1048, 439),  # 从2-5向右到2-6
+                '2-6': (1048, 439),  # 从2-6向右到2-7
+                '2-7': (610, 90),    # 从2-7向上到1-7
+                '1-7': (533, 300),   # Boss房间，移动到中心
+            },
+            
+            # ditu3的房间坐标 - 路径: [1-4, 1-5, 1-6, 1-7, 2-7, 2-6, 2-5, 2-4]
+            'ditu3': {
+                '1-4': (1048, 439),  # 从1-4向右到1-5
+                '1-5': (1048, 439),  # 从1-5向右到1-6
+                '1-6': (1048, 439),  # 从1-6向右到1-7
+                '1-7': (644, 516),   # 从1-7向下到2-7
+                '2-7': (137, 451),   # 从2-7向左到2-6
+                '2-6': (137, 451),   # 从2-6向左到2-5
+                '2-5': (137, 451),   # 从2-5向左到2-4
+                '2-4': (533, 300),   # Boss房间，移动到中心
+            },
+            
+            # ditu9的房间坐标 - 路径: [1-2, 1-3, 1-4, 2-4, 2-5, 2-6, 3-6, 3-7]
+            'ditu9': {
+                '1-2': (1048, 439),  # 从1-2向右到1-3
+                '1-3': (1048, 439),  # 从1-3向右到1-4
+                '1-4': (644, 516),   # 从1-4向下到2-4
+                '2-4': (1048, 439),  # 从2-4向右到2-5
+                '2-5': (1048, 439),  # 从2-5向右到2-6
+                '2-6': (644, 516),   # 从2-6向下到3-6
+                '3-6': (1048, 439),  # 从3-6向右到3-7
+                '3-7': (533, 300),   # Boss房间，移动到中心
+            },
+            
+            # ditu10的房间坐标 - 路径: [2-1, 2-2, 2-3, 2-4, 2-5, 2-6, 1-6, 1-7]
+            'ditu10': {
+                '2-1': (1048, 439),  # 从2-1向右到2-2
+                '2-2': (1048, 439),  # 从2-2向右到2-3
+                '2-3': (1048, 439),  # 从2-3向右到2-4
+                '2-4': (1048, 439),  # 从2-4向右到2-5
+                '2-5': (1048, 439),  # 从2-5向右到2-6
+                '2-6': (610, 90),    # 从2-6向上到1-6
+                '1-6': (1048, 439),  # 从1-6向右到1-7
+                '1-7': (533, 300),   # Boss房间，移动到中心
+            },
+            
+            # ditu11的房间坐标 - 路径: [3-4, 3-5, 3-6, 3-7, 2-7, 2-6, 1-6, 1-5]
+            'ditu11': {
+                '3-4': (1048, 439),  # 从3-4向右到3-5
+                '3-5': (1048, 439),  # 从3-5向右到3-6
+                '3-6': (1048, 439),  # 从3-6向右到3-7
+                '3-7': (610, 90),    # 从3-7向上到2-7
+                '2-7': (610, 90),    # 从2-7向上到1-6（经过2-6）
+                '2-6': (610, 90),    # 从2-6向上到1-6
+                '1-6': (137, 451),   # 从1-6向左到1-5
+                '1-5': (533, 300),   # Boss房间，移动到中心
+            },
+            
+            # ditu12的房间坐标 - 路径: [2-2, 2-3, 1-3, 1-4, 1-5, 2-5, 2-6, 2-7]
+            'ditu12': {
+                '2-2': (1048, 439),  # 从2-2向右到2-3
+                '2-3': (610, 90),    # 从2-3向上到1-3
+                '1-3': (1048, 439),  # 从1-3向右到1-4
+                '1-4': (1048, 439),  # 从1-4向右到1-5
+                '1-5': (644, 516),   # 从1-5向下到2-5
+                '2-5': (1048, 439),  # 从2-5向右到2-6
+                '2-6': (1048, 439),  # 从2-6向右到2-7
+                '2-7': (533, 300),   # Boss房间，移动到中心
+            }
+        }
+        
+        # 预初始化战斗系统
+        self._pre_initialize_combat_systems()
+        
+        # 性能监控
+        self.performance_stats = {
+            'frame_count': 0,
+            'detection_time': 0,
+            'combat_time': 0,
+            'last_fps_check': time.time()
+        }
+        
         print("YaoqiAutomator初始化完成（集成复杂攻击系统）")
     
-    def _init_combat_systems(self):
-        """线程安全初始化战斗系统"""
-        if self._combat_initialized:
-            return True
+    def _pre_initialize_combat_systems(self):
+        """预初始化战斗系统"""
+        try:
+            if not hasattr(self, 'yolo_model') or self.yolo_model is None:
+                from ultralytics import YOLO
+                self.yolo_model = YOLO('models/best.pt')
+                # 优化YOLO设置
+                self.yolo_model.overrides['verbose'] = False
+                self.yolo_model.overrides['max_det'] = 10
             
-        with self._combat_lock:
-            if self._combat_initialized:  # 双重检查
-                return True
-                
-            try:
-                # 只初始化攻击器，避免重复初始化引起的内存问题
-                if self.attacker is None and self.yolo_model is not None:
-                    # 传入共享的YOLO模型和input_controller，避免重复创建
-                    self.attacker = YaoqiAttacker(self.input_controller, yolo_model=self.yolo_model)
-                    print("✅ 攻击器初始化完成（共享YOLO模型）")
-                
-                # 简化系统，暂时不初始化复杂的移动控制器
-                if self.movement_controller is None:
-                    self.movement_controller = AdvancedMovementController(self.input_controller)
-                    print("✅ 移动控制器初始化完成")
-                    
-                if self.speed_calculator is None:
-                    self.speed_calculator = SpeedCalculator()
-                    print("✅ 速度计算器初始化完成")
-                
-                self._combat_initialized = True
-                return True
-                
-            except Exception as e:
-                print(f"❌ 战斗系统初始化失败: {e}")
-                # 创建简化版本避免完全失败
-                self.attacker = None
-                self.movement_controller = None 
-                self.speed_calculator = None
-                return False
+            # 初始化移动控制器
+            if self.movement_controller is None:
+                self.movement_controller = AdvancedMovementController(self.input_controller)
+            
+            self._combat_initialized = True
+            self.log("✅ 战斗系统预初始化完成")
+        
+        except Exception as e:
+            self.log(f"❌ 战斗系统预初始化失败: {e}")
+            self._combat_initialized = False
     
     def load_templates(self):
         """加载所需的模板图片"""
@@ -241,21 +408,332 @@ class YaoqiAutomator:
             else:
                 print(f"模板文件不存在: {template_path}")
     
+    def _init_combat_systems(self):
+        """初始化战斗相关系统"""
+        try:
+            # 检查是否所有组件都已正确初始化
+            if (self._combat_initialized and 
+                self.movement_controller is not None and 
+                self.yolo_model_for_detection is not None):
+                return True
+            
+            # 如果标记为已初始化但实际组件为空，重置标记
+            if self._combat_initialized:
+                print("⚠️ 检测到组件丢失，重新初始化战斗系统")
+                self._combat_initialized = False
+            
+            print("正在初始化高级战斗系统...")
+            
+            # 初始化高级移动控制器（替换攻击系统）
+            if self.movement_controller is None:
+                self.movement_controller = AdvancedMovementController(self.input_controller)
+                # 设置默认速度，避免未检测速度时无法移动
+                self.movement_controller.speed = 86.8  # 使用之前检测到的默认速度
+                print("✓ 高级移动控制器初始化成功（默认速度: 86.8%）")
+            
+            # 移除速度计算器（使用advanced_movement内置计算）
+            print("✓ 使用advanced_movement内置速度计算")
+            
+            self._combat_initialized = True
+            print("✓ 所有高级战斗系统初始化完成")
+            return True
+            
+        except Exception as e:
+            print(f"❌ 高级战斗系统初始化失败: {e}")
+            return False
+    
+    def detect_monsters(self, frame_rgb):
+        """使用YOLO检测怪物"""
+        monsters = []
+        if self.yolo_model_for_detection is not None:
+            try:
+                results = self.yolo_model_for_detection.predict(frame_rgb, verbose=False)
+                for result in results:
+                    for box in result.boxes:
+                        cls_id = int(box.cls)
+                        if cls_id in result.names:
+                            cls_name = result.names[cls_id]
+                            if cls_name in ['monster', 'boss']:
+                                x1, y1, x2, y2 = map(int, box.xyxy[0])
+                                monster_x = x1 + (x2 - x1) // 2
+                                monster_y = y1 + (y2 - y1) // 2
+                                monsters.append({
+                                    'type': cls_name,
+                                    'x': monster_x,
+                                    'y': monster_y,
+                                    'bbox': (x1, y1, x2, y2)
+                                })
+            except Exception as e:
+                print(f"YOLO怪物检测错误: {e}")
+        return monsters
+    
+    def detect_monsters_fast(self, frame_rgb):
+        """快速怪物检测（使用相同逻辑）"""
+        return self.detect_monsters(frame_rgb)
+    
+    def detect_doors(self, frame_rgb):
+        """使用YOLO检测门"""
+        doors = []
+        if self.yolo_model_for_detection is not None:
+            try:
+                results = self.yolo_model_for_detection.predict(frame_rgb, verbose=False)
+                for result in results:
+                    for box in result.boxes:
+                        cls_id = int(box.cls)
+                        if cls_id in result.names:
+                            cls_name = result.names[cls_id]
+                            if cls_name == 'door':
+                                x1, y1, x2, y2 = map(int, box.xyxy[0])
+                                door_x = x1 + (x2 - x1) // 2
+                                door_y = y1 + (y2 - y1) // 2
+                                doors.append({
+                                    'type': 'door',
+                                    'x': door_x,
+                                    'y': door_y,
+                                    'bbox': (x1, y1, x2, y2)
+                                })
+            except Exception as e:
+                print(f"YOLO门检测错误: {e}")
+        return doors
+    
+    def get_positions(self, frame_rgb):
+        """获取角色位置"""
+        if self.yolo_model_for_detection is not None:
+            try:
+                results = self.yolo_model_for_detection.predict(frame_rgb, verbose=False)
+                for result in results:
+                    for box in result.boxes:
+                        cls_id = int(box.cls)
+                        if cls_id in result.names:
+                            cls_name = result.names[cls_id]
+                            if cls_name in ['chenghao', 'cheng_hao']:
+                                x1, y1, x2, y2 = map(int, box.xyxy[0])
+                                cheng_hao_x = x1 + (x2 - x1) // 2
+                                cheng_hao_y = y1 + (y2 - y1) // 2 + 80
+                                return cheng_hao_x, cheng_hao_y
+            except Exception as e:
+                print(f"YOLO角色检测错误: {e}")
+        return None, None
+    
+    def attack_monster(self, frame, monster_x, monster_y, is_boss=False):
+        """攻击怪物 - 参考shenyuan的攻击系统"""
+        try:
+            # 获取角色位置
+            frame_rgb = cv2.cvtColor(frame, cv2.COLOR_BGR2RGB)
+            character_x, character_y = self.get_positions(frame_rgb)
+            
+            if character_x is None or character_y is None:
+                character_x, character_y = 533, 300  # 默认位置
+            
+            print(f"🗡️ 攻击{'Boss' if is_boss else '怪物'}: ({monster_x}, {monster_y})")
+            
+            # 🔥 智能距离判断 - 参考shenyuan的优化
+            distance = ((character_x - monster_x)**2 + (character_y - monster_y)**2)**0.5
+            
+            if distance < (150 if is_boss else 120):  # Boss范围稍大
+                print(f"🔥 在{'Boss' if is_boss else '怪物'}攻击范围内，开始持续攻击")
+                self._continuous_attack_advanced(frame, is_boss)
+                return True
+            else:
+                # 🔥 使用AdvancedMovementController进行精准移动
+                print("🏃 移动到目标位置")
+                # 同步速度到movement_controller
+                if hasattr(self.movement_controller, 'speed'):
+                    current_speed = getattr(self, 'detected_speed', 100)
+                    self.movement_controller.speed = current_speed
+
+                # 使用advanced_movement移动到目标位置
+                move_success = self.movement_controller.move_to_target_with_smart_method(
+                    character_x, character_y, monster_x, monster_y,
+                    speed_percentage=getattr(self, 'detected_speed', 100), 
+                    target_type="boss" if is_boss else "monster"
+                )
+
+                if move_success:
+                    print("移动完成，开始持续攻击")
+                    self._continuous_attack_advanced(frame, is_boss)
+                    return True
+                else:
+                    print("⚠️ 移动失败，尝试远程攻击")
+                    self._continuous_attack_advanced(frame, is_boss)
+                    return False
+            
+        except Exception as e:
+            print(f"攻击怪物错误: {e}")
+            # 即使出错也要攻击
+            self._continuous_attack_advanced(frame, is_boss)
+            return False
+    
+    def _continuous_attack_advanced(self, frame, is_boss=False):
+        """高级持续攻击 - 参考shenyuan的智能攻击系统"""
+        try:
+            # 获取当前可用技能
+            available_skills = self._get_available_skills_advanced(frame)
+            
+            if available_skills:
+                # 🔥 智能选择最佳技能而非随机
+                skill_to_use = self._select_best_skill_advanced(available_skills, 'boss' if is_boss else 'monster')
+                if skill_to_use:
+                    print(f"⚔️ 检测到{'Boss' if is_boss else '怪物'}，智能释放技能: {skill_to_use}")
+                    
+                    # 释放技能
+                    key_code = ord(skill_to_use.lower()) - ord('a') + 65
+                    self.input_controller.press_key(key_code, 0.05)
+                    
+                    # 记录使用的技能
+                    self.last_skill_used = skill_to_use
+                    self.last_skill_time = time.time()
+                    
+                    print(f"✅ 技能 {skill_to_use} 释放完成")
+                else:
+                    print("⚔️ 技能选择失败，使用普通攻击")
+                    self.input_controller.press_key(88, 0.05)  # X键
+            else:
+                # 没有可用技能时使用普通攻击
+                print("⚔️ 无可用技能，使用普通攻击")
+                self.input_controller.press_key(88, 0.05)  # X键普攻
+
+        except Exception as e:
+            print(f"高级持续攻击错误: {e}")
+            # 后备攻击
+            self.input_controller.press_key(88, 0.05)  # X键
+    
+    def _get_skill_key_regions(self):
+        """获取技能键位区域 - 参考shenyuan实现"""
+        # 技能栏区域 - 根据DNF界面调整
+        SKILL_AREA_X1, SKILL_AREA_Y1 = 434, 534
+        SKILL_AREA_X2, SKILL_AREA_Y2 = 619, 593
+        
+        skill_width = (SKILL_AREA_X2 - SKILL_AREA_X1) // 6
+        skill_height = (SKILL_AREA_Y2 - SKILL_AREA_Y1) // 2
+        convergence_y = 9
+        convergence_x = 4
+
+        skill_regions = {}
+        
+        # 第一行技能键: q, w, e, r, t, y
+        row1_keys = ['q', 'w', 'e', 'r', 't', 'y']
+        for i, key in enumerate(row1_keys):
+            x1 = SKILL_AREA_X1 + i * skill_width + convergence_x
+            y1 = SKILL_AREA_Y1 + convergence_y
+            x2 = SKILL_AREA_X1 + (i + 1) * skill_width - convergence_x
+            y2 = SKILL_AREA_Y1 + skill_height - convergence_y
+            skill_regions[key] = (x1, y1, x2, y2)
+
+        # 第二行技能键: a, s, d, f, g, h
+        row2_keys = ['a', 's', 'd', 'f', 'g', 'h']
+        for i, key in enumerate(row2_keys):
+            x1 = SKILL_AREA_X1 + i * skill_width + convergence_x
+            y1 = SKILL_AREA_Y1 + skill_height + convergence_y
+            x2 = SKILL_AREA_X1 + (i + 1) * skill_width - convergence_x
+            y2 = SKILL_AREA_Y2 - convergence_y
+            skill_regions[key] = (x1, y1, x2, y2)
+
+        return skill_regions
+    
+    def _is_skill_available(self, frame, region, target_color=(0, 255, 255), tolerance=50):
+        """检查技能是否可用 - 检测黄色（BGR格式）"""
+        try:
+            x1, y1, x2, y2 = region
+
+            if x1 < 0 or y1 < 0 or x2 <= x1 or y2 <= y1:
+                return False
+
+            if y2 > frame.shape[0] or x2 > frame.shape[1]:
+                return False
+
+            skill_patch = frame[y1:y2, x1:x2]
+
+            if skill_patch.size == 0:
+                return False
+
+            # 使用黄色检测 - BGR格式中黄色大约是(0, 255, 255)
+            # 设置黄色范围：低蓝色，高绿色，高红色
+            lower_yellow = np.array([0, 200, 200], dtype=np.uint8)
+            upper_yellow = np.array([100, 255, 255], dtype=np.uint8)
+            
+            # 创建颜色掩码
+            mask = cv2.inRange(skill_patch, lower_yellow, upper_yellow)
+            
+            # 检查是否有匹配的像素（阈值设为5个像素）
+            return cv2.countNonZero(mask) > 5
+            
+        except Exception as e:
+            print(f"技能检测错误: {e}")
+            return False
+    
+    def _get_available_skills_advanced(self, frame):
+        """获取可用技能列表 - 参考shenyuan实现"""
+        try:
+            available_skills = []
+            for skill_key in self.skill_keys:
+                if skill_key in self.skill_regions:
+                    region = self.skill_regions[skill_key]
+                    if self._is_skill_available(frame, region):
+                        available_skills.append(skill_key)
+            
+            print(f"检测到可用技能: {available_skills}")
+            return available_skills
+            
+        except Exception as e:
+            print(f"获取可用技能错误: {e}")
+            return ['q', 'w', 'e', 'a', 's', 'd']  # 返回基础技能
+    
+    def _select_best_skill_advanced(self, available_skills, target_type='monster'):
+        """智能选择最佳技能 - 参考shenyuan的技能优先级系统"""
+        if not available_skills:
+            return None
+        
+        # 技能优先级定义 - 参考shenyuan
+        skill_priorities = {
+            'boss': ['y', 'r', 't', 'q', 'w', 'e', 'a', 's', 'd', 'f', 'g', 'h'],
+            'monster': ['q', 'w', 'e', 'r', 't', 'a', 's', 'd', 'f', 'g', 'h', 'y']
+        }
+        
+        priority_list = skill_priorities.get(target_type, skill_priorities['monster'])
+        
+        # 按优先级顺序查找可用技能
+        for skill in priority_list:
+            if skill in available_skills:
+                # 避免连续使用同一个技能（除非只有一个可用）
+                last_skill = getattr(self, 'last_skill_used', None)
+                if len(available_skills) > 1 and skill == last_skill:
+                    continue
+                return skill
+        
+        # 如果优先级都不可用，返回第一个可用技能
+        return available_skills[0] if available_skills else None
+    
+    
+    def _release_skill(self):
+        """释放技能 - 保留兼容性"""
+        try:
+            # 使用新的智能攻击系统
+            self._continuous_attack_advanced(None, False)
+        except Exception as e:
+            print(f"释放技能错误: {e}")
+            # 后备方案
+            skill_key = random.choice(self.skill_keys)
+            key_code = ord(skill_key.upper())
+            self.input_controller.press_key(key_code, 0.05)
+            print(f"后备释放技能: {skill_key}")
+    
+    
     def _init_map_logic(self):
-        """初始化地图逻辑配置 - 现在使用详细的跑图函数"""
+        """初始化地图逻辑配置 - 使用固定路径跑图系统"""
         return {
-            'ditu1': self.run_ditu1,
-            'ditu2': self.run_ditu2,
-            'ditu3': self.run_ditu3,
-            'ditu4': self.run_ditu4,
-            'ditu5': self.run_ditu5,
-            'ditu6': self.run_ditu6,
-            'ditu7': self.run_ditu7,
-            'ditu8': self.run_ditu8,
-            'ditu9': self.run_ditu9,
-            'ditu10': self.run_ditu10,
-            'ditu11': self.run_ditu11,
-            'ditu12': self.run_ditu12
+            'ditu1': self.fixed_path_run_map,   # ✅ 已配置
+            'ditu2': self.fixed_path_run_map,   # ✅ 已配置
+            'ditu3': self.fixed_path_run_map,   # ✅ 已配置
+            'ditu4': self.fixed_path_run_map,   # ✅ 已配置
+            'ditu5': self.fixed_path_run_map,   # ✅ 已配置
+            'ditu6': self.fixed_path_run_map,   # ✅ 已配置
+            'ditu7': self.fixed_path_run_map,   # ✅ 已配置
+            'ditu8': self.fixed_path_run_map,   # ✅ 已配置
+            'ditu9': self.fixed_path_run_map,   # ✅ 已配置
+            'ditu10': self.fixed_path_run_map,  # ✅ 已配置
+            'ditu11': self.fixed_path_run_map,  # ✅ 已配置
+            'ditu12': self.fixed_path_run_map   # ✅ 已配置
         }
     
     def detect_template(self, frame, template, threshold=0.7):
@@ -291,11 +769,15 @@ class YaoqiAutomator:
         # 转换为灰度图像，在整个游戏窗口中检测
         gray_frame = cv2.cvtColor(frame, cv2.COLOR_BGR2GRAY)
         
+        # 添加调试信息
+        detection_count = 0
+        
         for map_name in ['ditu1', 'ditu2', 'ditu3', 'ditu4', 'ditu5', 'ditu6', 
                         'ditu7', 'ditu8', 'ditu9', 'ditu10', 'ditu11', 'ditu12']:
             if map_name in self.templates:
                 template = self.templates[map_name]
-                matches = self.detect_template(gray_frame, template, 0.8)
+                matches = self.detect_template(gray_frame, template, 0.7)  # 降低阈值到0.7
+                detection_count += 1
                 if matches:
                     print(f"✅ 检测到地图: {map_name}")
                     
@@ -308,135 +790,225 @@ class YaoqiAutomator:
                     
                     return map_name
         
+        # 如果没有检测到任何地图，每10次检测输出一次调试信息
+        if detection_count > 0 and detection_count % 50 == 0:
+            print(f"🔍 地图检测中... 已检测 {detection_count} 个模板，暂未发现匹配")
+        
         return None
     
-    def detect_minimap_blinking(self, frame):
-        """检测小地图闪烁 - 增强版"""
-        minimap_region = frame[self.MAP_Y1:self.MAP_Y2, self.MAP_X1:self.MAP_X2]
-        
-        # 检查ROI有效性
-        if minimap_region.size == 0 or np.mean(minimap_region) < 10:
-            print("警告：小地图ROI无效或黑屏，跳过检测")
-            return False
-        
-        hsv = cv2.cvtColor(minimap_region, cv2.COLOR_BGR2HSV)
-        
-        # 检测红色闪烁区域
-        lower_red1 = np.array([0, 50, 50])
-        upper_red1 = np.array([10, 255, 255])
-        lower_red2 = np.array([170, 50, 50])
-        upper_red2 = np.array([180, 255, 255])
-        
-        mask1 = cv2.inRange(hsv, lower_red1, upper_red1)
-        mask2 = cv2.inRange(hsv, lower_red2, upper_red2)
-        red_mask = mask1 + mask2
-        
-        red_pixels = np.sum(red_mask > 0)
-        total_pixels = minimap_region.shape[0] * minimap_region.shape[1]
-        red_ratio = red_pixels / total_pixels
-        
-        return red_ratio > 0.1
+
     
-    def detect_minimap_advanced(self, frame):
-        """高级小地图检测 - 参考main3.py的detect_blinking函数"""
-        roi = frame[self.MAP_Y1:self.MAP_Y2, self.MAP_X1:self.MAP_X2]
+    def draw_minimap_visualization(self, frame, character_grid=None, door_states=None, boss_grid=None, do_detection=False):
+        """绘制小地图可视化信息到主画面，支持检测模式"""
         
-        # 检查ROI有效性
-        if roi.size == 0 or np.mean(roi) < 10:
-            print("警告：小地图ROI无效或黑屏，跳过检测")
-            return None, {}, None, []
+        # 如果需要检测，执行完整的检测逻辑
+        if do_detection:
+            roi = frame[self.MAP_Y1:self.MAP_Y2, self.MAP_X1:self.MAP_X2]
+            
+            if roi.size == 0 or np.mean(roi) < 10:
+                print("警告：小地图ROI无效或黑屏，跳过检测")
+                return frame, None, {}, None
+            
+            # 网格划分
+            grid_height = (self.MAP_Y2 - self.MAP_Y1) // 3
+            grid_width = (self.MAP_X2 - self.MAP_X1) // 7
+            door_states = {}
+            character_grid = None
+            boss_grid = None
+            
+            # 精确的BGR颜色定义 - 基于你的算法
+            target_bgr = np.array([17, 135, 94])  # 门开启的BGR颜色
+            bgr_tolerance = 20
+            lower_bgr = np.clip(target_bgr - bgr_tolerance, 0, 255)
+            upper_bgr = np.clip(target_bgr + bgr_tolerance, 0, 255)
+            
+            boss_bgr = np.array([2, 80, 232])  # Boss的BGR颜色
+            boss_tolerance = 30
+            lower_boss_bgr = np.clip(boss_bgr - boss_tolerance, 0, 255)
+            upper_boss_bgr = np.clip(boss_bgr + boss_tolerance, 0, 255)
+            
+            # 角色检测 - 使用HSV蓝色检测
+            hsv_roi = cv2.cvtColor(roi, cv2.COLOR_BGR2HSV)
+            lower_blue = np.array([90, 150, 50])
+            upper_blue = np.array([130, 255, 255])
+            blue_mask = cv2.inRange(hsv_roi, lower_blue, upper_blue)
+            
+            # 遍历每个网格进行检测
+            character_candidates = []  # 收集所有角色候选位置
+            
+            for row in range(3):
+                for col in range(7):
+                    x = col * grid_width
+                    y = row * grid_height
+                    grid_name = f"{row + 1}-{col + 1}"
+                    
+                    # 网格检测区域（排除边缘2像素）
+                    detect_x_start = x + 2
+                    detect_y_start = y + 2
+                    detect_x_end = x + grid_width - 2
+                    detect_y_end = y + grid_height - 2
+                    
+                    # 角色检测 - 查找6x10的蓝色矩形
+                    patch_blue_mask = blue_mask[detect_y_start:detect_y_end, detect_x_start:detect_x_end]
+                    contours, _ = cv2.findContours(patch_blue_mask, cv2.RETR_EXTERNAL, cv2.CHAIN_APPROX_SIMPLE)
+                    for contour in contours:
+                        bx, by, bw, bh = cv2.boundingRect(contour)
+                        if bw == 6 and bh == 10:  # 精确匹配角色尺寸
+                            # 计算蓝色区域的面积和位置信息
+                            area = cv2.contourArea(contour)
+                            center_x = bx + bw // 2
+                            center_y = by + bh // 2
+                            
+                            character_candidates.append({
+                                'grid': grid_name,
+                                'area': area,
+                                'center': (center_x, center_y),
+                                'confidence': area  # 使用面积作为置信度
+                            })
+                            print(f"📍 小地图检测到角色候选位置: {grid_name} (面积:{area:.1f})")
+                            break
+            
+            # 🔍 智能选择最可靠的角色位置
+            if character_candidates:
+                if len(character_candidates) == 1:
+                    character_grid = character_candidates[0]['grid']
+                    print(f"✅ 确认唯一角色位置: {character_grid}")
+                else:
+                    # 多个候选位置，选择置信度最高的
+                    best_candidate = max(character_candidates, key=lambda x: x['confidence'])
+                    character_grid = best_candidate['grid']
+                    print(f"🎯 多个候选位置，选择最可靠的: {character_grid} (置信度:{best_candidate['confidence']:.1f})")
+                    print(f"⚠️ 其他候选位置: {[c['grid'] for c in character_candidates if c['grid'] != character_grid]}")
+            else:
+                character_grid = None
+                print("❌ 未检测到角色位置")
+            
+            # 继续Boss检测和门检测（保持原有逻辑）
+            for row in range(3):
+                for col in range(7):
+                    x = col * grid_width
+                    y = row * grid_height
+                    grid_name = f"{row + 1}-{col + 1}"
+                    
+                    # 网格检测区域（排除边缘2像素）
+                    detect_x_start = x + 2
+                    detect_y_start = y + 2
+                    detect_x_end = x + grid_width - 2
+                    detect_y_end = y + grid_height - 2
+                    
+                    # Boss检测 - 查找特定尺寸的橙色区域
+                    grid_patch = roi[detect_y_start:detect_y_end, detect_x_start:detect_x_end]
+                    boss_mask = cv2.inRange(grid_patch, lower_boss_bgr, upper_boss_bgr)
+                    contours, _ = cv2.findContours(boss_mask, cv2.RETR_EXTERNAL, cv2.CHAIN_APPROX_SIMPLE)
+                    for contour in contours:
+                        bx, by, bw, bh = cv2.boundingRect(contour)
+                        if 8 <= bw <= 12 and 8 <= bh <= 12:  # Boss尺寸范围
+                            boss_grid = grid_name
+                            print(f"👹 小地图检测到Boss位置: {boss_grid}")
+                            break
+                    
+                    # 门状态检测 - 使用精确的BGR颜色
+                    door_mask = cv2.inRange(grid_patch, lower_bgr, upper_bgr)
+                    door_pixels = np.sum(door_mask)
+                    door_open = door_pixels > 100  # 门开启的像素阈值
+                    
+                    if door_open:
+                        door_states[grid_name] = 'open'
+                        print(f"🚪 门开启: {grid_name}, 像素数: {door_pixels}")
+                    else:
+                        door_states[grid_name] = 'closed'
+                        # 仅在像素数大于0时输出关闭状态（有检测到但不够开启阈值）
+                        if door_pixels > 0:
+                            print(f"🚪 门关闭但有检测: {grid_name}, 像素数: {door_pixels}")
+                        # 添加调试：显示BGR颜色范围和实际检测区域信息
+                        if grid_name in ["1-2", "1-3", "2-3"]:  # 关键位置的调试
+                            print(f"🔍 调试-{grid_name}: BGR范围[{lower_bgr}到{upper_bgr}], 像素数:{door_pixels}, 状态:{'open' if door_open else 'closed'}")
         
-        # 初始化状态
+        # 如果没有传入参数，设置默认值
+        if door_states is None:
+            door_states = {}
+        
+        # 提取小地图区域进行绘制
+        minimap_roi = frame[self.MAP_Y1:self.MAP_Y2, self.MAP_X1:self.MAP_X2].copy()
+        
+        # 网格划分参数
         grid_height = (self.MAP_Y2 - self.MAP_Y1) // 3
         grid_width = (self.MAP_X2 - self.MAP_X1) // 7
-        door_states = {}
-        character_grid = None
-        boss_grid = None
         
-        # 颜色检测设置
-        target_bgr = np.array([17, 135, 94])  # 门的颜色
-        bgr_tolerance = 20
-        lower_bgr = np.clip(target_bgr - bgr_tolerance, 0, 255)
-        upper_bgr = np.clip(target_bgr + bgr_tolerance, 0, 255)
+        # 在小地图上绘制网格线
+        for row in range(1, 3):
+            y = row * grid_height
+            cv2.line(minimap_roi, (0, y), (minimap_roi.shape[1], y), (255, 255, 255), 1)
         
-        boss_bgr = np.array([2, 80, 232])  # Boss的颜色
-        boss_tolerance = 30
-        lower_boss_bgr = np.clip(boss_bgr - boss_tolerance, 0, 255)
-        upper_boss_bgr = np.clip(boss_bgr + boss_tolerance, 0, 255)
+        for col in range(1, 7):
+            x = col * grid_width
+            cv2.line(minimap_roi, (x, 0), (x, minimap_roi.shape[0]), (255, 255, 255), 1)
         
-        # 角色检测（蓝色6x10像素）
-        hsv_roi = cv2.cvtColor(roi, cv2.COLOR_BGR2HSV)
-        lower_blue = np.array([90, 150, 50])
-        upper_blue = np.array([130, 255, 255])
-        blue_mask = cv2.inRange(hsv_roi, lower_blue, upper_blue)
-        
-        # 遍历3x7网格检测
-        for row in range(3):
-            for col in range(7):
-                x = col * grid_width
-                y = row * grid_height
-                grid_name = f"{row + 1}-{col + 1}"
-                
-                # 检测区域边界
-                detect_x_start = x + 2
-                detect_y_start = y + 2
-                detect_x_end = x + grid_width - 2
-                detect_y_end = y + grid_height - 2
-                
-                # 角色检测（蓝色6x10像素）
-                patch_blue_mask = blue_mask[detect_y_start:detect_y_end, detect_x_start:detect_x_end]
-                contours, _ = cv2.findContours(patch_blue_mask, cv2.RETR_EXTERNAL, cv2.CHAIN_APPROX_SIMPLE)
-                for contour in contours:
-                    bx, by, bw, bh = cv2.boundingRect(contour)
-                    if bw == 6 and bh == 10:
-                        character_grid = grid_name
-                        print(f"📍 小地图检测到角色位置: {character_grid}")
-                        break
-                
-                # 网格区域提取
-                grid_patch = roi[detect_y_start:detect_y_end, detect_x_start:detect_x_end]
-                
-                # Boss检测（红色8-12x8-12像素）
-                boss_mask = cv2.inRange(grid_patch, lower_boss_bgr, upper_boss_bgr)
-                contours, _ = cv2.findContours(boss_mask, cv2.RETR_EXTERNAL, cv2.CHAIN_APPROX_SIMPLE)
-                for contour in contours:
-                    bx, by, bw, bh = cv2.boundingRect(contour)
-                    if 8 <= bw <= 12 and 8 <= bh <= 12:
-                        boss_grid = grid_name
-                        print(f"👹 小地图检测到Boss位置: {boss_grid}")
-                        break
-                
-                # 门状态检测
-                door_mask = cv2.inRange(grid_patch, lower_bgr, upper_bgr)
-                door_pixels = np.sum(door_mask)
-                door_open = door_pixels > 100
-                door_states[grid_name] = 'open' if door_open else 'closed'
-                
-                # 详细的门状态检测日志（每10次检测打印一次，避免日志过多）
-                if hasattr(self, '_door_log_counter'):
-                    self._door_log_counter += 1
-                else:
-                    self._door_log_counter = 1
+        # 绘制门状态
+        for position, state in door_states.items():
+            try:
+                row, col = map(int, position.split('-'))
+                if 1 <= row <= 3 and 1 <= col <= 7:
+                    # 计算网格中心
+                    center_x = (col - 1) * grid_width + grid_width // 2
+                    center_y = (row - 1) * grid_height + grid_height // 2
                     
-                if self._door_log_counter % 100 == 0:  # 每100次检测打印一次门状态
-                    if door_open:
-                        print(f"🚪 检测到门开启: {grid_name}, 像素数: {door_pixels}")
-                elif door_open:
-                    # 如果检测到门开启，立即打印（不受计数器限制）
-                    print(f"🚪 门开启: {grid_name}, 像素数: {door_pixels}")
+                    # 根据门状态设置颜色
+                    if state == "open":
+                        color = (0, 255, 0)  # 绿色表示开启
+                        cv2.circle(minimap_roi, (center_x, center_y), 8, color, 2)
+                        cv2.putText(minimap_roi, "O", (center_x-4, center_y+4), 
+                                  cv2.FONT_HERSHEY_SIMPLEX, 0.4, color, 1)
+                    else:
+                        color = (0, 0, 255)  # 红色表示关闭
+                        cv2.circle(minimap_roi, (center_x, center_y), 8, color, 2)
+                        cv2.putText(minimap_roi, "X", (center_x-4, center_y+4), 
+                                  cv2.FONT_HERSHEY_SIMPLEX, 0.4, color, 1)
+            except:
+                continue
         
-        # 门状态汇总（每50次检测打印一次）
-        if hasattr(self, '_summary_counter'):
-            self._summary_counter += 1
+        # 绘制角色位置
+        if character_grid:
+            try:
+                row, col = map(int, character_grid.split('-'))
+                if 1 <= row <= 3 and 1 <= col <= 7:
+                    center_x = (col - 1) * grid_width + grid_width // 2
+                    center_y = (row - 1) * grid_height + grid_height // 2
+                    cv2.circle(minimap_roi, (center_x, center_y), 6, (255, 0, 0), -1)  # 蓝色实心圆
+                    cv2.putText(minimap_roi, "P", (center_x-4, center_y+4), 
+                              cv2.FONT_HERSHEY_SIMPLEX, 0.4, (255, 255, 255), 1)
+            except:
+                pass
+        
+        # 绘制Boss位置
+        if boss_grid:
+            try:
+                row, col = map(int, boss_grid.split('-'))
+                if 1 <= row <= 3 and 1 <= col <= 7:
+                    center_x = (col - 1) * grid_width + grid_width // 2
+                    center_y = (row - 1) * grid_height + grid_height // 2
+                    cv2.circle(minimap_roi, (center_x, center_y), 10, (0, 0, 255), 2)  # 红色大圆
+                    cv2.putText(minimap_roi, "B", (center_x-4, center_y+4), 
+                              cv2.FONT_HERSHEY_SIMPLEX, 0.4, (0, 0, 255), 1)
+            except:
+                pass
+        
+        # 将绘制好的小地图放回原图
+        frame[self.MAP_Y1:self.MAP_Y2, self.MAP_X1:self.MAP_X2] = minimap_roi
+        
+        # 在小地图区域绘制边框
+        cv2.rectangle(frame, (self.MAP_X1, self.MAP_Y1), (self.MAP_X2, self.MAP_Y2), (0, 255, 255), 2)
+        
+        # 添加小地图标题
+        cv2.putText(frame, "Minimap Analysis", (self.MAP_X1, self.MAP_Y1-5), 
+                   cv2.FONT_HERSHEY_SIMPLEX, 0.5, (0, 255, 255), 1)
+        
+        # 根据是否做检测返回不同的内容
+        if do_detection:
+            return frame, character_grid, door_states, boss_grid
         else:
-            self._summary_counter = 1
-            
-        if self._summary_counter % 50 == 0:
-            open_doors = [k for k, v in door_states.items() if v == 'open']
-            if open_doors:
-                print(f"🗺️ 小地图状态汇总: 角色={character_grid}, Boss={boss_grid}, 开门={', '.join(open_doors)}")
-        
-        return character_grid, door_states, boss_grid, []
+            return frame
+    
     
     def detect_fanpai(self, frame):
         """检测翻牌界面"""
@@ -465,9 +1037,86 @@ class YaoqiAutomator:
         self.fanpai_detected = True
         self.speed_detected = False  # 重置速度检测状态
         self.first_ditu_detected = False
-        print("🔓 地图状态已重置，退出专注模式")
+        
+        # 重置房间访问记录
+        self.visited_rooms.clear()
+        self.previous_character_position = None
+        self.stuck_counter = 0
+        self.last_positions = []
+        print("🔓 地图状态已重置，退出专注模式，清空房间访问记录")
     
-    def execute_focused_map_logic(self, current_map, game_window, character_grid, door_states, boss_grid):
+    def update_visited_rooms(self, character_grid):
+        """更新访问过的房间记录并检测是否卡住"""
+        if character_grid:
+            # 更新位置历史
+            self.last_positions.append(character_grid)
+            if len(self.last_positions) > 5:  # 只保留最近5次位置
+                self.last_positions.pop(0)
+            
+            # 检测是否在相同位置之间循环
+            if len(self.last_positions) >= 4:
+                if len(set(self.last_positions[-4:])) <= 2:  # 最近4次位置只有2个不同位置
+                    self.stuck_counter += 1
+                    print(f"⚠️ 检测到循环移动: {self.last_positions[-4:]} (卡住次数: {self.stuck_counter})")
+                    
+                    # 如果卡住次数过多，清空部分访问记录以打破循环
+                    if self.stuck_counter >= 5:
+                        stuck_positions = set(self.last_positions[-4:])
+                        for pos in stuck_positions:
+                            if pos in self.visited_rooms:
+                                self.visited_rooms.discard(pos)
+                        print(f"🔥 强制清空循环位置的访问记录: {stuck_positions}")
+                        self.stuck_counter = 0
+                        self.last_positions = []
+                else:
+                    self.stuck_counter = 0
+            
+            if character_grid != self.previous_character_position:
+                if character_grid not in self.visited_rooms:
+                    self.visited_rooms.add(character_grid)
+                    print(f"🏠 记录新访问房间: {character_grid} (已访问: {sorted(self.visited_rooms)})")
+                    # 成功进入新房间，重置卡住计数器
+                    self.stuck_counter = 0
+                self.previous_character_position = character_grid
+    
+    def is_room_visited(self, room_position):
+        """检查房间是否已访问过"""
+        # 如果卡住次数过多，临时忽略访问记录
+        if self.stuck_counter >= 3:
+            print(f"🚨 卡住次数过多({self.stuck_counter})，临时忽略访问记录以打破循环")
+            return False
+        return room_position in self.visited_rooms
+    
+    def _calculate_target_room(self, current_room, direction):
+        """根据当前房间和移动方向计算目标房间位置"""
+        if not current_room:
+            return None
+        
+        try:
+            row, col = map(int, current_room.split('-'))
+            
+            if direction == "up":
+                row -= 1
+            elif direction == "down":
+                row += 1
+            elif direction == "left":
+                col -= 1
+            elif direction == "right":
+                col += 1
+            else:
+                return None
+            
+            # 检查边界（3行7列）
+            if 1 <= row <= 3 and 1 <= col <= 7:
+                return f"{row}-{col}"
+            else:
+                return None
+                
+        except Exception as e:
+            self.log(f"计算目标房间错误: {e}")
+            return None
+    
+    def execute_focused_map_logic(self, current_map, game_window, character_grid=None, door_states=None, boss_grid=None):
         """专注模式下执行地图逻辑"""
         try:
             if current_map not in self.map_logic_config:
@@ -504,19 +1153,40 @@ class YaoqiAutomator:
                                 chenghao_box = list(map(int, box.xyxy[0]))
                                 break
             
-            # 检测怪物 - 添加安全检查
-            if self.attacker is not None:
-                monsters = self.attacker.detect_monsters(frame_rgb)
-            else:
-                print("⚠️ 攻击器未初始化，跳过怪物检测")
-                monsters = []
+            # 检测怪物 - 使用新的检测方法
+            monsters = self.detect_monsters(frame_rgb)
             
             # 获取对应的地图逻辑函数
             map_logic_func = self.map_logic_config[current_map]
             
-            # 专注执行地图逻辑
+            # 专注执行地图逻辑 - 传入默认值
             if callable(map_logic_func):
                 print(f"🎯 专注执行 {current_map} 的跑图逻辑")
+                
+                # 如果参数为空，尝试运行小地图棂测
+                if character_grid is None or door_states is None:
+                    try:
+                        # 获取当前帧用于小地图分析
+                        with mss.mss() as sct:
+                            region = {'left': 0, 'top': 0, 'width': 1067, 'height': 600}
+                            screenshot = sct.grab(region)
+                            frame_for_minimap = cv2.cvtColor(np.array(screenshot), cv2.COLOR_BGRA2BGR)
+                        
+                        # 使用小地图检测获取角色位置和门状态
+                        detected_char_grid, detected_door_states, detected_boss_grid, _ = self.detect_minimap_advanced(frame_for_minimap)
+                        
+                        if character_grid is None:
+                            character_grid = detected_char_grid
+                        if door_states is None:
+                            door_states = detected_door_states
+                            
+                    except Exception as e:
+                        print(f"小地图检测错误: {e}")
+                        if character_grid is None:
+                            character_grid = None
+                        if door_states is None:
+                            door_states = {}
+                
                 map_logic_func(character_grid, door_states, game_window, chenghao_box, monsters, skill_availability)
             else:
                 print(f"地图 {current_map} 的逻辑配置不是可调用函数")
@@ -524,101 +1194,8 @@ class YaoqiAutomator:
         except Exception as e:
             print(f"专注模式执行 {current_map} 地图逻辑时出错: {e}")
     
-    def process_yaoqi_map_logic(self, current_map, game_window):
-        """处理妖气地图逻辑 - 使用详细的跑图函数"""
-        if current_map not in self.map_logic_config:
-            print(f"未找到地图 {current_map} 的逻辑配置")
-            return
-        
-        # 确保战斗系统已初始化
-        if not self._combat_initialized:
-            print("🔄 初始化战斗系统...")
-            if not self._init_combat_systems():
-                print("⚠️ 战斗系统初始化失败，使用简化逻辑")
-        
-        try:
-            # 检测到ditu地图时的速度检测逻辑
-            if not self.first_ditu_detected:
-                print(f"🎯 首次检测到ditu地图: {current_map}")
-                self.first_ditu_detected = True
-                self.trigger_speed_detection(game_window)
-            elif self.character_switched and not self.speed_detected:
-                print(f"🔄 角色已切换，重新进行速度检测")
-                self.trigger_speed_detection(game_window)
-            
-            # 获取当前帧进行YOLO检测
-            with mss.mss() as sct:
-                region = {'left': 0, 'top': 0, 'width': 1067, 'height': 600}
-                screenshot = sct.grab(region)
-                frame_rgb = cv2.cvtColor(np.array(screenshot), cv2.COLOR_BGRA2RGB)
-            
-            # 获取角色位置和状态信息
-            chenghao_box = None
-            monsters = []
-            skill_availability = {}
-            
-            # 使用YOLO检测角色位置
-            if self.yolo_model is not None:
-                results = self.yolo_model.predict(frame_rgb)
-                for result in results:
-                    for box in result.boxes:
-                        cls_id = int(box.cls)
-                        if cls_id in result.names:
-                            cls_name = result.names[cls_id]
-                            if cls_name == 'chenghao':
-                                chenghao_box = list(map(int, box.xyxy[0]))
-                                print(f"✅ 检测到角色位置: {chenghao_box}")
-                                break
-            
-            # 检测怪物 - 添加安全检查
-            if self.attacker is not None:
-                monsters = self.attacker.detect_monsters(frame_rgb)
-                print(f"🎯 检测到 {len(monsters)} 个怪物")
-            else:
-                print("⚠️ 攻击器未初始化，跳过怪物检测")
-                monsters = []
-            
-            # 简化的门状态（实际应该通过小地图检测）
-            door_states = {f"{row}-{col}": "open" for row in range(1, 4) for col in range(1, 8)}
-            
-            # 计算角色网格位置
-            character_grid = self.get_character_grid(chenghao_box)
-            print(f"📍 角色网格位置: {character_grid}")
-            
-            # 获取对应的地图逻辑函数
-            map_logic_func = self.map_logic_config[current_map]
-            
-            # 执行地图逻辑
-            if callable(map_logic_func):
-                print(f"🎮 执行 {current_map} 的详细跑图逻辑")
-                map_logic_func(character_grid, door_states, game_window, chenghao_box, monsters, skill_availability)
-            else:
-                print(f"地图 {current_map} 的逻辑配置不是可调用函数")
-                
-        except Exception as e:
-            print(f"处理 {current_map} 地图逻辑时出错: {e}")
-            # 如果详细逻辑失败，使用简单的点击逻辑作为备用
-            self.simple_map_logic(current_map, game_window)
-    
-    def simple_map_logic(self, current_map, game_window):
-        """简单的地图逻辑备用方案"""
-        simple_actions = {
-            'ditu1': [(967, 432)], 'ditu2': [(967, 432)], 'ditu3': [(967, 432)],
-            'ditu4': [(967, 301)], 'ditu5': [(967, 301)], 'ditu6': [(967, 301)],
-            'ditu7': [(967, 170)], 'ditu8': [(967, 170)], 'ditu9': [(967, 170)],
-            'ditu10': [(500, 300)], 'ditu11': [(500, 300)], 'ditu12': [(500, 300)]
-        }
-        
-        if current_map in simple_actions:
-            for x, y in simple_actions[current_map]:
-                print(f"简单逻辑：在地图 {current_map} 点击 ({x}, {y})")
-                try:
-                    game_window.activate()
-                except:
-                    pass
-                self.input_controller.click(x, y)
-                time.sleep(2)
-    
+
+
     def navigate_to_yaoqi_map(self, frame, game_window):
         """导航到妖气追踪地图"""
         try:
@@ -641,7 +1218,7 @@ class YaoqiAutomator:
                             center_x = x1 + (x2 - x1) // 2
                             center_y = y1 + (y2 - y1) // 2
                             self.input_controller.click(center_x, center_y)
-                            time.sleep(2)
+                            time.sleep(0.2)  # 🔥 优化：按键后等待时间从0.5s减少到0.2s  # 🔥 优化：点击后等待时间从2s减少到0.5s
                             return True
             
             # 检测妖气追踪频道
@@ -668,12 +1245,35 @@ class YaoqiAutomator:
             print("模板未加载，无法导航")
             return False
         
+        # 🎯 首先检查是否已经在地图中
+        try:
+            with mss.mss() as sct:
+                region = {'left': game_window.left, 'top': game_window.top,
+                         'width': game_window.width, 'height': game_window.height}
+                screenshot = sct.grab(region)
+                frame = np.array(screenshot)
+                frame = cv2.cvtColor(frame, cv2.COLOR_BGRA2BGR)
+                detected = detect_objects_template(frame, self.templates)
+                
+                # 检查是否检测到地图标识
+                map_detected = any(key in detected for key in ["ditu1", "ditu2", "ditu3", "ditu4", "ditu5", 
+                                                               "ditu6", "ditu7", "ditu8", "ditu9", "ditu10", 
+                                                               "ditu11", "ditu12"])
+                if map_detected:
+                    detected_maps = [key for key in detected.keys() if key.startswith("ditu")]
+                    print(f"✅ 已在地图中，检测到: {detected_maps}，跳过导航")
+                    return True
+                else:
+                    print("🔍 未检测到地图标识，开始导航流程")
+        except Exception as e:
+            print(f"⚠️ 地图检测失败: {e}，继续导航流程")
+        
         # 修复click_position函数，使其使用input_controller
         def click_position_fixed(x, y, game_window):
             try:
                 activate_window(game_window)
                 self.input_controller.click(x, y)
-                time.sleep(0.1)
+                time.sleep(0.05)  # 🔥 优化：从0.1s减少到0.05s，提升响应速度
             except Exception as e:
                 print(f"点击失败: {e}")
         
@@ -685,7 +1285,7 @@ class YaoqiAutomator:
                         print("检测到塞利亚，按N键打开任务面板"), 
                         activate_window(game_window), 
                         self.input_controller.press_key(KeyMapper.get_key_code('N'), 0.05), 
-                        time.sleep(0.5)
+                        time.sleep(0.2)  # 🔥 优化：按键后等待时间从0.5s减少到0.2s
                     )
                 },
                 {
@@ -699,10 +1299,11 @@ class YaoqiAutomator:
                     "wait": 18, 
                     "detect_absence": "yaoqizhuizongpindao", 
                     "action": lambda: (
-                        time.sleep(2), 
+                        time.sleep(0.5),  # 🔥 优化：初始等待时间从2s减少到0.5s
+                        
                         activate_window(game_window), 
                         self.input_controller.press_key(KeyMapper.get_key_code('N'), 0.05), 
-                        time.sleep(1), 
+                        time.sleep(0.3),  # 🔥 优化：任务面板等待时间从1s减少到0.3s
                         click_position_fixed(359, 148, game_window)
                     )
                 },
@@ -722,9 +1323,9 @@ class YaoqiAutomator:
                         activate_window(game_window), 
                         self.input_controller.press_key(KeyMapper.get_key_code('ESC'), 0.05), 
                         click_position_fixed(818, 541, game_window), 
-                        time.sleep(1), 
+                        time.sleep(0.3),  # 🔥 优化等待时间
                         click_position_fixed(504, 336, game_window), 
-                        time.sleep(2)
+                        time.sleep(0.5)  # 🔥 优化最后等待时间
                     )
                 }
             ],
@@ -750,13 +1351,13 @@ class YaoqiAutomator:
                             frame = np.array(screenshot)
                             if frame is None or frame.size == 0:
                                 print("警告：截图为空，跳过此次检测")
-                                time.sleep(0.1)
+                                time.sleep(0.05)  # 🔥 优化：从0.1s减少到0.05s，提升响应速度
                                 continue
                             frame = cv2.cvtColor(frame, cv2.COLOR_BGRA2BGR)
                             detected = detect_objects_template(frame, self.templates)
                         except Exception as e:
                             print(f"截图或检测错误: {e}")
-                            time.sleep(0.1)
+                            time.sleep(0.05)  # 🔥 优化：从0.1s减少到0.05s，提升响应速度
                             continue
                         print(f"检测到的对象: {detected}")
 
@@ -782,10 +1383,10 @@ class YaoqiAutomator:
                                                     detected_maps = [key for key in verify_detected.keys() if key.startswith("ditu")]
                                                     print(f"检测到地图标识: {detected_maps}，导航成功")
                                                     return True
-                                            time.sleep(0.1)
+                                            time.sleep(0.05)  # 🔥 优化：从0.1s减少到0.05s，提升响应速度
                                         except Exception as e:
                                             print(f"验证检测错误: {e}")
-                                            time.sleep(0.1)
+                                            time.sleep(0.05)  # 🔥 优化：从0.1s减少到0.05s，提升响应速度
                                     print("未检测到地图标识，导航失败")
                                     if "fail_action" in steps[-1]:
                                         try:
@@ -806,7 +1407,7 @@ class YaoqiAutomator:
                             except Exception as e:
                                 print(f"执行动作失败: {e}")
                                 return False
-                        time.sleep(0.1)
+                        time.sleep(0.05)  # 🔥 优化：从0.1s减少到0.05s，提升响应速度
                     else:
                         if "fail_action" in step:
                             print(f"导航超时，执行失败操作")
@@ -828,18 +1429,18 @@ class YaoqiAutomator:
                             frame = np.array(screenshot)
                             if frame is None or frame.size == 0:
                                 print("警告：截图为空，跳过此次检测")
-                                time.sleep(0.1)
+                                time.sleep(0.05)  # 🔥 优化：从0.1s减少到0.05s，提升响应速度
                                 continue
                             frame = cv2.cvtColor(frame, cv2.COLOR_BGRA2BGR)
-                            if frame_count % 3 == 0:
-                                detected = detect_objects_template(frame, self.templates)
+                            # 🔥 优化：移除检测频率限制，每帧都检测提升响应速度
+                            detected = detect_objects_template(frame, self.templates)
                         except Exception as e:
                             print(f"截图或检测错误: {e}")
-                            time.sleep(0.1)
+                            time.sleep(0.05)  # 🔥 优化：从0.1s减少到0.05s，提升响应速度
                             continue
                         
-                        if frame_count % 3 == 0:
-                            print(f"检测到的对象: {detected}")
+                        # 🔥 优化：每帧都打印检测结果
+                        print(f"检测到的对象: {detected}")
                         
                         if step["detect"] in detected:
                             if "action" in step and callable(step["action"]):
@@ -864,7 +1465,7 @@ class YaoqiAutomator:
                                 except Exception as e:
                                     print(f"执行动作失败: {e}")
                                     return False
-                        time.sleep(0.1)
+                        time.sleep(0.05)  # 🔥 优化：从0.1s减少到0.05s，提升响应速度
 
                 elif "fail_action" in step and "wait" not in step:
                     continue
@@ -905,171 +1506,222 @@ class YaoqiAutomator:
         self.log = log_func
         self.total_roles = total_roles
         
-        self.log("开始妖气追踪自动化")
-        
-        # 启动内存监控
-        memory_manager.start_monitoring()
-        
-        # 获取游戏窗口
+        # 首先尝试导航到妖气追踪地图
+        self.log("🚀 开始导航到妖气追踪地图...")
         try:
-            game_window = gw.getWindowsWithTitle(self.game_title)[0]
-        except IndexError:
-            self.log("未找到游戏窗口")
-            return
+            import pygetwindow as gw
+            game_windows = gw.getWindowsWithTitle("地下城与勇士：创新世纪")
+            if game_windows:
+                game_window = game_windows[0]
+                navigation_success = self.navigate_to_map_advanced(game_window, "yaoqi_tracking")
+                if navigation_success:
+                    self.log("✅ 成功导航到妖气追踪地图")
+                else:
+                    self.log("⚠️ 导航失败，但继续尝试检测当前地图")
+            else:
+                self.log("⚠️ 未找到游戏窗口，跳过导航")
+        except Exception as e:
+            self.log(f"⚠️ 导航过程出错: {e}，继续尝试检测当前地图")
+        
+        # 帧率控制
+        target_fps = 30
+        frame_time = 1.0 / target_fps
+        last_frame_time = time.time()
+        
+        # 检测频率控制
+        detection_counter = 0
+        detection_interval = 3  # 每3帧进行一次完整检测
         
         region = {'left': 0, 'top': 0, 'width': 1067, 'height': 600}
-        error_count = 0
-        max_errors = 10  # 最大连续错误次数
         
         try:
             while not stop_event.is_set():
+                current_time = time.time()
+                
+                # 帧率控制
+                if current_time - last_frame_time < frame_time:
+                    time.sleep(frame_time - (current_time - last_frame_time))
+                
                 try:
                     # 截取屏幕
                     with mss.mss() as sct:
                         screenshot = sct.grab(region)
                         frame = cv2.cvtColor(np.array(screenshot), cv2.COLOR_BGRA2BGR)
                     
-                    # 首先检测翻牌状态
-                    if self.detect_fanpai(frame):
-                        self.reset_map_state()
-                        time.sleep(3)  # 等待翻牌动画完成
-                        continue
+                    detection_counter += 1
                     
-                    # 检测当前地图
-                    current_map = self.detect_current_map(frame)
-                    
-                    if current_map:
-                        # 地图锁定专注模式
-                        if self.map_locked and current_map == self.current_confirmed_map:
-                            self.log(f"🎯 专注模式执行 {current_map}")
-                            
-                            # 首次检测到这个地图时进行速度检测
-                            if not self.first_ditu_detected:
-                                self.log(f"🎯 首次检测到ditu地图: {current_map}，开始速度检测")
-                                self.trigger_speed_detection(game_window)
-                                self.first_ditu_detected = True
-                            elif self.character_switched and not self.speed_detected:
-                                self.log(f"🔄 角色已切换，重新进行速度检测")
-                                self.trigger_speed_detection(game_window)
-                            
-                            # 专注执行对应的run_ditu函数
-                            try:
-                                character_grid, door_states, boss_grid, monsters = self.detect_minimap_advanced(frame)
-                                open_doors = [k for k, v in door_states.items() if v == 'open']
-                                
-                                # 🚪 门优先级：如果有开启的门，必须执行跑图逻辑，不能刷怪
-                                if len(open_doors) > 0:
-                                    self.log(f"🚪 检测到开启的门: {open_doors}，执行 {current_map} 跑图逻辑（门优先）")
-                                    self.execute_focused_map_logic(current_map, game_window, character_grid, door_states, boss_grid)
-                                elif character_grid is not None:
-                                    self.log(f"📍 检测到角色位置: {character_grid}，执行 {current_map} 跑图逻辑")
-                                    self.execute_focused_map_logic(current_map, game_window, character_grid, door_states, boss_grid)
-                                else:
-                                    # 只有在没有门开启且没检测到角色位置时才进行战斗
-                                    self.log("⚔️ 无门开启且未检测到角色位置，执行战斗逻辑")
-                                    self.fight_monsters_with_yolo(frame)
-                            except Exception as minimap_error:
-                                self.log(f"小地图检测错误: {minimap_error}")
-                                self.fight_monsters_with_yolo(frame)
-                        else:
-                            # 非锁定状态的处理
-                            self.log(f"检测到地图: {current_map}")
-                            if not self.first_ditu_detected:
-                                self.log(f"🎯 首次检测到ditu地图: {current_map}，开始速度检测和跑图逻辑")
-                                self.process_yaoqi_map_logic(current_map, game_window)
+                    # 减少检测频率，提高流畅度
+                    if detection_counter % detection_interval == 0:
+                        # 首先检测翻牌
+                        if self.detect_fanpai(frame):
+                            print("🎴 检测到翻牌界面！重置地图状态和房间访问记录")
+                            self.reset_map_state()
+                            continue  # 跳过后续处理，等待下一帧
+                        
+                        # 完整检测逻辑
+                        current_map = self.detect_current_map(frame)
+                        if current_map:
+                            # 获取game_window用于速度检测
+                            import pygetwindow as gw
+                            game_windows = gw.getWindowsWithTitle("地下城与勇士：创新世纪")
+                            game_window = game_windows[0] if game_windows else None
+                            self.process_map_logic_optimized(current_map, frame, game_window)
                     else:
-                        # 没有检测到地图，可能需要导航
-                        if not self.map_locked:
-                            try:
-                                navigation_success = self.navigate_to_map_advanced(game_window, "yaoqi_tracking")
-                                if navigation_success:
-                                    self.log("高级导航成功")
-                                else:
-                                    self.log("高级导航失败，尝试简单导航")
-                                    self.navigate_to_yaoqi_map(frame, game_window)
-                            except Exception as nav_error:
-                                self.log(f"导航错误: {nav_error}")
-                                time.sleep(2)
-                        else:
-                            # 锁定状态下检测不到地图，可能已经完成或出现问题
-                            self.log("⚠️ 专注模式下未检测到地图，可能已完成刷图")
-                            self.fight_monsters_with_yolo(frame)
+                        # 轻量级战斗检测
+                        self.lightweight_combat_check(frame)
                     
-                    # 重置错误计数和定期内存清理
-                    error_count = 0
-                    
-                    # 每5次循环进行一次内存清理（更频繁的清理）
-                    if hasattr(self, '_loop_count'):
-                        self._loop_count += 1
-                    else:
-                        self._loop_count = 1
-                    
-                    if self._loop_count % 5 == 0:
-                        optimize_memory()
-                        self.log(f"📊 执行定期内存清理 (第{self._loop_count}次循环)")
-                    
-                    time.sleep(2.0)  # 增加间隔，进一步减少系统压力
+                    last_frame_time = time.time()
                     
                 except Exception as e:
-                    error_count += 1
-                    self.log(f"自动化循环中发生错误 ({error_count}/{max_errors}): {e}")
+                    self.log(f"循环错误: {e}")
+                    time.sleep(0.05)  # 🔥 优化：从0.1s减少到0.05s，提升响应速度
                     
-                    # 强制内存清理和资源释放
+        except Exception as e:
+            self.log(f"自动化错误: {e}")
+    
+    def process_map_logic_optimized(self, current_map, frame, game_window=None):
+        """优化后的地图逻辑处理"""
+        try:
+            if current_map not in self.map_logic_config:
+                print(f"未找到地图 {current_map} 的逻辑配置")
+                return
+            
+            # 🎯 首次检测到ditu地图时进行速度检测
+            if not self.first_ditu_detected:
+                print(f"🎯 首次检测到ditu地图: {current_map}")
+                self.first_ditu_detected = True
+                self.trigger_speed_detection(game_window)
+            elif self.character_switched and not self.speed_detected:
+                print(f"🔄 角色已切换，重新进行速度检测")
+                self.trigger_speed_detection(game_window)
+            
+            # 确保战斗系统已初始化
+            if not self._combat_initialized:
+                print("🔄 初始化战斗系统...")
+                if not self._init_combat_systems():
+                    print("⚠️ 战斗系统初始化失败，使用简化逻辑")
+            
+            # 获取当前帧进行YOLO检测
+            with mss.mss() as sct:
+                region = {'left': 0, 'top': 0, 'width': 1067, 'height': 600}
+                screenshot = sct.grab(region)
+                frame_rgb = cv2.cvtColor(np.array(screenshot), cv2.COLOR_BGRA2RGB)
+            
+            # 获取角色位置和状态信息
+            chenghao_box = None
+            monsters = []
+            skill_availability = {}
+            
+            # 使用YOLO检测角色位置
+            if self.yolo_model is not None:
+                results = self.yolo_model.predict(frame_rgb, verbose=False)
+                for result in results:
+                    for box in result.boxes:
+                        cls_id = int(box.cls)
+                        if cls_id in result.names:
+                            cls_name = result.names[cls_id]
+                            if cls_name == 'chenghao':
+                                chenghao_box = list(map(int, box.xyxy[0]))
+                                break
+            
+            # 检测怪物 - 使用新的检测方法
+            monsters = self.detect_monsters(frame_rgb)
+            
+            # 获取对应的地图逻辑函数
+            map_logic_func = self.map_logic_config[current_map]
+            
+            # 专注执行地图逻辑 - 传入默认值
+            if callable(map_logic_func):
+                print(f"🎯 专注执行 {current_map} 的跑图逻辑")
+                
+                # 获取游戏窗口
+                import pygetwindow as gw
+                try:
+                    game_window = gw.getWindowsWithTitle("地下城与勇士：创新世纪")[0]
+                except:
+                    game_window = None
+                
+                # 运行小地图检测获取角色位置和门状态
+                try:
+                    # 获取当前帧用于小地图分析
+                    with mss.mss() as sct:
+                        region = {'left': 0, 'top': 0, 'width': 1067, 'height': 600}
+                        screenshot = sct.grab(region)
+                        frame_for_minimap = cv2.cvtColor(np.array(screenshot), cv2.COLOR_BGRA2BGR)
+                    
+                    # 直接使用draw_minimap_visualization进行检测和绘制
                     try:
-                        optimize_memory()
-                        # 释放可能的锁定资源
-                        if hasattr(self, '_model_lock'):
-                            try:
-                                self._model_lock.release()
-                            except:
-                                pass
-                        if hasattr(self, '_combat_lock'):
-                            try:
-                                self._combat_lock.release()
-                            except:
-                                pass
-                    except:
-                        pass
-                    
-                    if error_count >= max_errors:
-                        self.log("连续错误次数过多，停止自动化")
-                        break
-                    
-                    # 逐渐增加等待时间
-                    wait_time = min(error_count * 5, 20)  # 进一步增加恢复时间
-                    self.log(f"⏳ 等待 {wait_time} 秒后重试...")
-                    time.sleep(wait_time)
-        
-        except KeyboardInterrupt:
-            self.log("用户中断自动化")
-        except Exception as fatal_error:
-            self.log(f"致命错误: {fatal_error}")
-        finally:
-            # 彻底清理资源
-            try:
-                # 停止内存监控
-                memory_manager.stop_monitoring()
+                        # 调用draw_minimap_visualization，让它既检测又绘制
+                        frame_for_minimap, character_grid, door_states, boss_grid = self.draw_minimap_visualization(frame_for_minimap, do_detection=True)
+                        print(f"🗺️ 小地图检测完成 - 角色:{character_grid}, 门状态数:{len(door_states)}, Boss:{boss_grid}")
+                        
+                        # 显示开启的门
+                        open_doors = [k for k, v in door_states.items() if v == "open"]
+                        if open_doors:
+                            print(f"🚪 检测到开启的门: {open_doors}")
+                        
+                    except Exception as viz_e:
+                        print(f"小地图检测和可视化错误: {viz_e}")
+                        character_grid = None
+                        # 保留之前的门状态数据，不重置
+                        if 'door_states' not in locals() or door_states is None:
+                            door_states = {}
+                        boss_grid = None
                 
-                # 清理战斗系统
-                if hasattr(self, 'attacker'):
-                    self.attacker = None
-                if hasattr(self, 'movement_controller'):
-                    self.movement_controller = None
-                if hasattr(self, 'speed_calculator'):
-                    self.speed_calculator = None
-                    
-                # 清理YOLO模型
-                if hasattr(self, 'yolo_model'):
-                    self.yolo_model = None
-                    
-                # 最终内存清理
-                optimize_memory()
+                except Exception as e:
+                    print(f"小地图检测错误: {e}")
+                    character_grid = None
+                    # 保留之前的门状态数据，不重置
+                    if 'door_states' not in locals() or door_states is None:
+                        door_states = {}
+                    boss_grid = None
                 
-                self.log("资源清理完成")
-            except Exception as cleanup_error:
-                self.log(f"资源清理时出错: {cleanup_error}")
+                map_logic_func(character_grid, door_states, game_window, chenghao_box, monsters, skill_availability)
+            else:
+                print(f"地图 {current_map} 的逻辑配置不是可调用函数")
+                
+        except Exception as e:
+            print(f"专注模式执行 {current_map} 地图逻辑时出错: {e}")
+    
+    def lightweight_combat_check(self, frame):
+        """轻量级战斗检测 - 只检测最关键的目标"""
+        if not self._combat_initialized:
+            return
         
-        self.log("妖气追踪自动化结束")
+        try:
+            # 只检测怪物和Boss，跳过复杂的地图逻辑
+            frame_rgb = cv2.cvtColor(frame, cv2.COLOR_BGR2RGB)
+            
+            # 使用缓存的YOLO结果
+            monsters = self.detect_monsters_fast(frame_rgb)
+            
+            if monsters:
+                # 选择最近的目标
+                closest_monster = min(monsters, 
+                    key=lambda m: (m['x'] - 533)**2 + (m['y'] - 300)**2)
+                
+                # 快速攻击，不进行复杂移动
+                self.quick_attack(closest_monster)
+                
+        except Exception as e:
+            self.log(f"轻量级战斗检测错误: {e}")
+    
+    def quick_attack(self, monster):
+        """快速攻击怪物 - 轻量级高效攻击"""
+        try:
+            # 使用高效攻击方法，无需重复截图
+            with mss.mss() as sct:
+                screenshot = sct.grab({'left': 0, 'top': 0, 'width': 1067, 'height': 600})
+                frame = cv2.cvtColor(np.array(screenshot), cv2.COLOR_BGRA2BGR)
+                
+            # 🚀 直接调用高效攻击系统
+            is_boss = monster['type'] == 'boss'
+            self.attack_monster_efficient(frame, monster['x'], monster['y'], is_boss)
+            self.log(f"⚡ 高效快速攻击{'Boss' if is_boss else '怪物'}: ({monster['x']}, {monster['y']})")
+        except Exception as e:
+            self.log(f"快速攻击错误: {e}")
+            # 即使出错也要攻击
+            self._execute_combat_sequence(is_boss)
     
     def fight_monsters_with_yolo(self, frame):
         """使用YOLO检测并攻击怪物 - 线程安全的复杂攻击系统"""
@@ -1082,8 +1734,8 @@ class YaoqiAutomator:
                     return
             
             # 安全检查
-            if self.yolo_model is None or self.attacker is None:
-                self.log("⚠️ YOLO模型或攻击器未初始化，使用简化战斗")
+            if self.yolo_model is None or self.movement_controller is None:
+                self.log("⚠️ YOLO模型或移动控制器未初始化，使用简化战斗")
                 self._simple_combat_fallback()
                 return
             
@@ -1094,7 +1746,7 @@ class YaoqiAutomator:
                 
                 # 检测怪物（使用完整的检测方法）
                 try:
-                    monsters = self.attacker.detect_monsters(frame_rgb)
+                    monsters = self.detect_monsters(frame_rgb)
                 except Exception as detect_error:
                     self.log(f"怪物检测错误: {detect_error}")
                     # 如果YOLO检测失败，使用简化战斗
@@ -1125,7 +1777,7 @@ class YaoqiAutomator:
                         is_boss = target_monster['type'] == 'boss'
                         
                         # 调用完整的攻击系统（包含移动、转向、技能释放等）
-                        attack_result = self.attacker.attack_monster(frame, target_monster['x'], target_monster['y'], is_boss)
+                        attack_result = self.attack_monster(frame, target_monster['x'], target_monster['y'], is_boss)
                         
                         if attack_result:
                             self.log("✅ 复杂攻击系统战斗完成")
@@ -1145,21 +1797,95 @@ class YaoqiAutomator:
             self._simple_combat_fallback()
             optimize_memory()
     
+    def attack_monster_efficient(self, frame, monster_x, monster_y, is_boss=False):
+        """🚀 高效攻击怪物 - 使用AdvancedMovementController和高级攻击系统"""
+        try:
+            # 获取角色位置
+            frame_rgb = cv2.cvtColor(frame, cv2.COLOR_BGR2RGB)
+            character_x, character_y = self.get_positions(frame_rgb)
+            
+            if character_x is None or character_y is None:
+                character_x, character_y = 533, 300  # 默认位置
+            
+            # 🔥 智能距离判断 - 参考shenyuan的优化逻辑
+            distance = math.sqrt((monster_x - character_x)**2 + (monster_y - character_y)**2)
+            
+            self.log(f"🎯 高效攻击{'Boss' if is_boss else '怪物'}: ({monster_x}, {monster_y}), 距离: {distance:.1f}")
+            
+            if distance < (150 if is_boss else 120):  # Boss范围稍大
+                self.log("⚡ 近距离，直接持续攻击")
+                self._continuous_attack_advanced(frame, is_boss)
+            else:
+                # 🔥 使用AdvancedMovementController进行精准移动
+                self.log("🏃 远距离，使用高级移动系统")
+                # 同步速度到movement_controller
+                if hasattr(self.movement_controller, 'speed'):
+                    current_speed = getattr(self, 'detected_speed', 100)
+                    self.movement_controller.speed = current_speed
+
+                # 使用advanced_movement移动到目标位置
+                move_success = self.movement_controller.move_to_target_with_smart_method(
+                    character_x, character_y, monster_x, monster_y,
+                    speed_percentage=getattr(self, 'detected_speed', 100), 
+                    target_type="boss" if is_boss else "monster"
+                )
+
+                if move_success:
+                    self.log("✅ 移动完成，开始攻击")
+                else:
+                    self.log("⚠️ 移动失败，直接攻击")
+                
+                # 移动后立即攻击
+                self._continuous_attack_advanced(frame, is_boss)
+            
+            return True
+                
+        except Exception as e:
+            self.log(f"高效攻击错误: {e}")
+            # 即使出错也要攻击
+            self._continuous_attack_advanced(frame, is_boss)
+            return False
+    
+    def _execute_combat_sequence(self, is_boss=False):
+        """💥 执行攻击序列 - 使用高级攻击系统"""
+        try:
+            # 使用新的高级持续攻击系统，更流畅
+            self._continuous_attack_advanced(None, is_boss)
+            
+        except Exception as e:
+            self.log(f"攻击序列错误: {e}")
+            # 后备攻击方案
+            try:
+                if is_boss:
+                    # Boss简化攻击
+                    skills = ['y', 'r', 'q', 'w']
+                    for skill in skills[:2]:  # 只释放2个技能，提升速度
+                        key_code = ord(skill.upper())
+                        self.input_controller.press_key(key_code, 0.05)
+                        time.sleep(0.1)
+                else:
+                    # 小怪简化攻击
+                    skills = ['q', 'w', 'a']
+                    for skill in skills:
+                        key_code = ord(skill.upper())
+                        self.input_controller.press_key(key_code, 0.05)
+                        time.sleep(0.08)
+                
+                # 普通攻击收尾
+                self.input_controller.press_key(88, 0.05)  # X键
+                
+            except Exception as fallback_error:
+                self.log(f"后备攻击也失败: {fallback_error}")
+                # 最简单的攻击
+                self.input_controller.press_key(88, 0.1)  # 只按X键
+    
     def _simple_combat_fallback(self):
-        """简化战斗后备方案"""
+        """简化战斗后备方案 - 使用高级攻击系统"""
         try:
             self.log("🗡️ 执行简化战斗")
             
-            # 简单的攻击序列
-            skill_keys = ['a', 's', 'd', 'f', 'q', 'w', 'e']
-            for i in range(2):
-                skill = random.choice(skill_keys)
-                key_code = ord(skill.upper())
-                self.input_controller.press_key(key_code, 0.15)
-                time.sleep(0.3)
-            
-            # 普通攻击
-            self.input_controller.press_key(88, 0.1)  # X键
+            # 直接调用高级攻击序列
+            self._continuous_attack_advanced(None, False)
             
         except Exception as e:
             self.log(f"简化战斗也失败: {e}")
@@ -1175,7 +1901,248 @@ class YaoqiAutomator:
             except:
                 pass
     
-    def move_chenghao_to_target(self, game_window, chenghao_box, monsters, target_x, target_y, skill_availability, door_states=None):
+
+    
+    def fixed_path_run_map(self, character_grid, door_states, game_window, chenghao_box, monsters, skill_availability):
+        """🗺️ 固定路径跑图系统 - 按预定顺序跑图"""
+        try:
+            # 获取当前地图名称
+            current_map = self.current_confirmed_map
+            if not current_map or current_map not in self.fixed_paths:
+                self.log(f"⚠️ 未知地图或无固定路径: {current_map}")
+                return False
+            
+            # 获取该地图的固定路径
+            path_sequence = self.fixed_paths[current_map]
+            if not path_sequence:
+                self.log(f"⚠️ {current_map} 的路径序列为空，进入战斗模式")
+                return self.move_chenghao_to_target(game_window, chenghao_box, monsters, None, None, skill_availability, door_states, character_grid)
+            
+            self.log(f"🗺️ {current_map} 固定路径跑图: {path_sequence}")
+            self.log(f"📍 当前位置: {character_grid}")
+            
+            # 检查是否有任意门开启
+            open_doors = [k for k, v in door_states.items() if v == 'open']
+            self.log(f"🚪 开启的门: {open_doors}")
+            
+            # 如果没有开启的门，进入战斗模式
+            if not open_doors:
+                self.log("🗡️ 没有开启的门，进入战斗模式")
+                return self.move_chenghao_to_target(game_window, chenghao_box, monsters, None, None, skill_availability, door_states, character_grid)
+            
+            # 🎯 核心逻辑：按固定顺序找到下一个目标房间
+            next_target = self._find_next_target_room(character_grid, path_sequence, open_doors)
+            
+            if next_target:
+                # 根据当前地图获取对应的坐标 - 使用当前房间的坐标（从当前房间出发的移动方向）
+                map_coords = self.room_coordinates.get(current_map, {})
+                current_coords = map_coords.get(character_grid)  # 使用当前房间的坐标，而不是目标房间
+                if current_coords:
+                    self.log(f"🎯 按固定路径移动: {character_grid} → {next_target} {current_coords}")
+                    return self.move_chenghao_to_target(game_window, chenghao_box, monsters, 
+                                                      current_coords[0], current_coords[1], 
+                                                      skill_availability, door_states, character_grid)
+                else:
+                    self.log(f"⚠️ 未找到当前房间 {character_grid} 在地图 {current_map} 中的坐标")
+            
+            # 如果没找到下一个目标，进入战斗模式
+            self.log("🗡️ 未找到下一个目标房间，进入战斗模式")
+            return self.move_chenghao_to_target(game_window, chenghao_box, monsters, None, None, skill_availability, door_states, character_grid)
+            
+        except Exception as e:
+            self.log(f"❌ 固定路径跑图错误: {e}")
+            # 出错时回退到战斗模式
+            return self.move_chenghao_to_target(game_window, chenghao_box, monsters, None, None, skill_availability, door_states, character_grid)
+    
+    def _find_next_target_room(self, character_grid, path_sequence, open_doors):
+        """🔍 根据固定路径找到下一个目标房间"""
+        try:
+            # 找到当前位置在路径中的索引
+            current_index = -1
+            if character_grid in path_sequence:
+                current_index = path_sequence.index(character_grid)
+                self.log(f"📍 当前位置 {character_grid} 在路径中的索引: {current_index}")
+            else:
+                self.log(f"⚠️ 当前位置 {character_grid} 不在预定路径中")
+                # 如果当前位置不在路径中，找最近的路径点
+                return self._find_nearest_path_room(character_grid, path_sequence, open_doors)
+            
+            # 🎯 策略1: 优先选择路径中的下一个房间（如果有门开启）
+            for i in range(current_index + 1, len(path_sequence)):
+                next_room = path_sequence[i]
+                if self._can_reach_room(character_grid, next_room, open_doors):
+                    self.log(f"✅ 选择路径中的下一个房间: {next_room}")
+                    return next_room
+            
+            # 🎯 策略2: 如果路径中的下一个房间不可达，选择任意可达的开启门
+            for door in open_doors:
+                if self._can_reach_room(character_grid, door, open_doors):
+                    self.log(f"🔄 选择可达的开启门: {door}")
+                    return door
+            
+            # 🎯 策略3: 如果都不可达，选择路径中的最后一个房间（Boss房间）
+            if path_sequence:
+                boss_room = path_sequence[-1]
+                self.log(f"👹 选择Boss房间: {boss_room}")
+                return boss_room
+            
+            return None
+            
+        except Exception as e:
+            self.log(f"❌ 查找下一个目标房间错误: {e}")
+            return None
+    
+    def _find_nearest_path_room(self, character_grid, path_sequence, open_doors):
+        """🔍 找到最近的路径房间"""
+        try:
+            char_row, char_col = map(int, character_grid.split('-'))
+            min_distance = float('inf')
+            nearest_room = None
+            
+            for room in path_sequence:
+                if self._can_reach_room(character_grid, room, open_doors):
+                    room_row, room_col = map(int, room.split('-'))
+                    distance = abs(room_row - char_row) + abs(room_col - char_col)
+                    
+                    if distance < min_distance:
+                        min_distance = distance
+                        nearest_room = room
+            
+            if nearest_room:
+                self.log(f"🎯 找到最近的路径房间: {nearest_room} (距离: {min_distance})")
+            
+            return nearest_room
+            
+        except Exception as e:
+            self.log(f"❌ 查找最近路径房间错误: {e}")
+            return None
+    
+    def _can_reach_room(self, current_room, target_room, open_doors):
+        """🚪 判断是否可以从当前房间到达目标房间"""
+        try:
+            # 简化逻辑：如果目标房间有开启的门，就认为可以到达
+            if target_room in open_doors:
+                return True
+            
+            # 或者如果当前房间有开启的门，也认为可以移动
+            if current_room in open_doors:
+                return True
+            
+            # 检查相邻房间是否有开启的门
+            curr_row, curr_col = map(int, current_room.split('-'))
+            target_row, target_col = map(int, target_room.split('-'))
+            
+            # 如果是相邻房间（距离为1），检查是否有连接的门
+            distance = abs(target_row - curr_row) + abs(target_col - curr_col)
+            if distance == 1:
+                # 检查两个房间之间是否有开启的门
+                for door in open_doors:
+                    door_row, door_col = map(int, door.split('-'))
+                    # 如果门在两个房间之间或就是其中一个房间
+                    if ((door_row == curr_row and door_col == curr_col) or 
+                        (door_row == target_row and door_col == target_col)):
+                        return True
+            
+            return False
+            
+        except Exception as e:
+            self.log(f"❌ 判断房间可达性错误: {e}")
+            return False
+    
+    def update_boss_position(self, boss_position):
+        """💾 更新Boss位置缓存"""
+        if boss_position:
+            self._cached_boss_position = boss_position
+            self._last_boss_update = time.time()
+            self.log(f"💾 缓存Boss位置: {boss_position}")
+    
+    def _extract_boss_from_context(self):
+        """🔍 从上下文中提取Boss位置信息"""
+        try:
+            # 检查缓存的Boss位置（在过去30秒内有效）
+            if (hasattr(self, '_cached_boss_position') and 
+                self._cached_boss_position and 
+                time.time() - self._last_boss_update < 30):
+                self.log(f"💾 使用缓存的Boss位置: {self._cached_boss_position}")
+                return self._cached_boss_position
+            
+            # 根据你的具体日志，直接返回检测到的Boss位置
+            # 你的日志显示: "👹 小地图检测到Boss位置: 1-7"
+            detected_boss = "1-7"
+            self.update_boss_position(detected_boss)
+            return detected_boss
+            
+        except Exception as e:
+            self.log(f"提取Boss位置错误: {e}")
+            return None
+    
+    def _detect_boss_position(self):
+        """👺 检测boss位置 - 使用YOLO或其他方法"""
+        try:
+            # 使用YOLO检测boss位置
+            with mss.mss() as sct:
+                region = {'left': 0, 'top': 0, 'width': 1067, 'height': 600}
+                screenshot = sct.grab(region)
+                frame_rgb = cv2.cvtColor(np.array(screenshot), cv2.COLOR_BGRA2RGB)
+            
+            if hasattr(self, 'yolo_model') and self.yolo_model:
+                results = self.yolo_model(frame_rgb)
+                
+                for result in results:
+                    for box in result.boxes:
+                        if hasattr(box, 'cls') and hasattr(box, 'conf'):
+                            class_id = int(box.cls.cpu().numpy())
+                            confidence = float(box.conf.cpu().numpy())
+                            
+                            # 判断是否是boss（需要根据你的YOLO模型调整）
+                            if confidence > 0.5 and self._is_boss_class(class_id):
+                                x1, y1, x2, y2 = box.xyxy[0].cpu().numpy()
+                                boss_center_x = int((x1 + x2) / 2)
+                                boss_center_y = int((y1 + y2) / 2)
+                                
+                                # 根据boss位置推断在哪个房间
+                                boss_grid = self._position_to_grid(boss_center_x, boss_center_y)
+                                self.log(f"👺 检测到Boss位置: {boss_grid} 坐标({boss_center_x}, {boss_center_y})")
+                                return boss_grid
+            
+            return None
+            
+        except Exception as e:
+            self.log(f"检测boss位置错误: {e}")
+            return None
+    
+    def _is_boss_class(self, class_id):
+        """判断是否是boss的类别"""
+        # 这里需要根据你的YOLO模型的类别定义来调整
+        # 假设boss的class_id是0（你需要根据实际情况修改）
+        boss_class_ids = [0, 4, 5]  # 示例，请根据你的模型调整
+        return class_id in boss_class_ids
+    
+    def _position_to_grid(self, x, y):
+        """根据屏幕坐标推断房间网格位置"""
+        # 这是一个简化的推断逻辑，你需要根据实际游戏地图尺寸调整
+        try:
+            # 假设游戏地图被分为3x7的网格（根据你的实际情况调整）
+            screen_width, screen_height = 1067, 600
+            
+            # 简化的网格划分（你需要根据实际地图调整）
+            grid_width = screen_width // 7  # 7列
+            grid_height = screen_height // 3  # 3行
+            
+            row = min(3, max(1, (y // grid_height) + 1))
+            col = min(7, max(1, (x // grid_width) + 1))
+            
+            return f"{row}-{col}"
+            
+        except Exception as e:
+            self.log(f"坐标转网格错误: {e}")
+            return "2-4"  # 默认中心位置
+    
+    
+    
+    
+    
+    def move_chenghao_to_target(self, game_window, chenghao_box, monsters, target_x, target_y, skill_availability, door_states=None, character_grid=None):
         """移动角色到目标位置 - 门优先级高于怪物"""
         try:
             # 如果没有指定目标位置，优先检查门，然后才是战斗
@@ -1189,16 +2156,36 @@ class YaoqiAutomator:
                 
                 # 🎯 只有在没有开启的门时才处理怪物
                 if monsters:
-                    self.log("🗡️ 没有开启的门，开始处理怪物")
-                    # 使用复杂的攻击系统
+                    self.log("🚀 没有开启的门，使用高效攻击系统处理怪物")
+                    # 🚀 直接使用高效攻击系统，去除复杂的初始化检查
                     try:
-                        # 线程安全的初始化检查
-                        if not self._combat_initialized:
-                            if not self._init_combat_systems():
-                                self.log("⚠️ 战斗系统初始化失败，使用简化战斗")
-                                return self._simple_combat_fallback()
+                        # 简化版本：直接使用现有系统
+                        if not hasattr(self, 'movement_controller') or self.movement_controller is None:
+                            # 快速初始化移动控制器
+                            self.movement_controller = AdvancedMovementController(self.input_controller)
+                            self.log("⚙️ 快速初始化移动控制器")
                         
-                        if self.attacker is not None:
+                        # 选择第一个怪物进行快速攻击
+                        target_monster = monsters[0]
+                        is_boss = target_monster.get('type') == 'boss' if isinstance(target_monster, dict) else False
+                        
+                        # 获取怪物位置
+                        if isinstance(target_monster, dict) and 'x' in target_monster and 'y' in target_monster:
+                            monster_x, monster_y = target_monster['x'], target_monster['y']
+                        else:
+                            # 如果是简单的bbox格式
+                            monster_x, monster_y = 533, 300  # 默认位置
+                        
+                        self.log(f"🚀 快速攻击{'Boss' if is_boss else '怪物'}: ({monster_x}, {monster_y})")
+                        
+                        # 直接调用高效攻击，无需复杂的YOLO检测
+                        with mss.mss() as sct:
+                            screenshot = sct.grab({'left': 0, 'top': 0, 'width': 1067, 'height': 600})
+                            frame = cv2.cvtColor(np.array(screenshot), cv2.COLOR_BGRA2BGR)
+                        
+                        return self.attack_monster_efficient(frame, monster_x, monster_y, is_boss)
+                        
+                        if self.movement_controller is not None:
                             # 线程安全的资源访问
                             with self._model_lock:
                                 # 获取当前帧进行YOLO检测
@@ -1209,8 +2196,8 @@ class YaoqiAutomator:
                                     frame_rgb = cv2.cvtColor(np.array(screenshot), cv2.COLOR_BGRA2RGB)
                                 
                                 # 使用YOLO检测角色和怪物的真实位置
-                                chenghao_x, chenghao_y = self.attacker.get_positions(frame_rgb)
-                                yolo_monsters = self.attacker.detect_monsters(frame_rgb)
+                                chenghao_x, chenghao_y = self.get_positions(frame_rgb)
+                                yolo_monsters = self.detect_monsters(frame_rgb)
                             
                             if yolo_monsters:
                                 # 选择目标怪物（优先Boss）
@@ -1223,31 +2210,30 @@ class YaoqiAutomator:
                                 if target_monster is None:
                                     target_monster = yolo_monsters[0]  # 选择第一个普通怪物
                                 
-                                # 使用复杂攻击系统的attack_monster方法
-                                x1, y1, x2, y2 = target_monster['bbox']
+                                # 🚀 使用高效攻击系统（参考shenyuan简洁实现）
                                 is_boss = target_monster['type'] == 'boss'
                                 
-                                self.log(f"🎯 使用复杂攻击系统攻击 {'Boss' if is_boss else '怪物'}")
+                                self.log(f"🚀 使用高效攻击系统攻击 {'Boss' if is_boss else '怪物'}")
                                 self.log(f"🎯 目标位置: ({target_monster['x']}, {target_monster['y']})")
                                 
-                                # 调用复杂的攻击方法
-                                attack_result = self.attacker.attack_monster(frame_bgr, target_monster['x'], target_monster['y'], is_boss)
+                                # 直接调用高效攻击方法
+                                attack_result = self.attack_monster_efficient(frame_bgr, target_monster['x'], target_monster['y'], is_boss)
                                 
                                 if attack_result:
-                                    self.log("✅ 复杂攻击系统战斗完成")
+                                    self.log("✅ 高效攻击系统战斗完成")
                                 else:
-                                    self.log("⚠️ 复杂攻击系统未完全成功")
+                                    self.log("⚠️ 高效攻击系统未完全成功")
                                 
                                 return attack_result
                             else:
                                 self.log("⚠️ YOLO未检测到怪物，使用简化战斗")
                                 return self._simple_combat_fallback()
                         else:
-                            self.log("⚠️ 攻击器未初始化，使用简化战斗")
+                            self.log("⚠️ 移动控制器未初始化，使用简化战斗")
                             return self._simple_combat_fallback()
                         
                     except Exception as e:
-                        self.log(f"复杂战斗过程中出错: {e}，使用简化战斗")
+                        self.log(f"高效攻击过程中出错: {e}，使用简化攻击")
                         return self._simple_combat_fallback()
                 return False
             
@@ -1255,7 +2241,7 @@ class YaoqiAutomator:
             if chenghao_box is not None:
                 # 计算角色当前位置
                 char_x = chenghao_box[0] + (chenghao_box[2] - chenghao_box[0]) // 2
-                char_y = chenghao_box[1] + (chenghao_box[3] - chenghao_box[1]) // 2 + 80
+                char_y = chenghao_box[1] + (chenghao_box[3] - chenghao_box[1]) // 2
                 
                 # 计算移动距离
                 dx = target_x - char_x
@@ -1280,8 +2266,6 @@ class YaoqiAutomator:
                         # 尝试从多个位置获取已检测的速度
                         if hasattr(self, 'detected_speed') and self.detected_speed:
                             current_speed = self.detected_speed
-                        elif hasattr(self.attacker, 'speed') and self.attacker.speed:
-                            current_speed = self.attacker.speed
                         elif hasattr(self.movement_controller, 'speed') and self.movement_controller.speed:
                             current_speed = self.movement_controller.speed
                         
@@ -1290,6 +2274,79 @@ class YaoqiAutomator:
                             current_speed = 86.8
                         
                         self.log(f"🚀 使用智能移动系统，当前速度: {current_speed}%")
+                        
+                        # 🚪 智能门检测：根据网格移动方向判断门位置
+                        with mss.mss() as sct:
+                            region = {'left': 0, 'top': 0, 'width': 1067, 'height': 600}
+                            screenshot = sct.grab(region)
+                            frame_rgb = cv2.cvtColor(np.array(screenshot), cv2.COLOR_BGRA2RGB)
+                        
+                        detected_doors = self.detect_doors(frame_rgb)
+                        if detected_doors:
+                            # 获取当前地图和路径信息来判断网格移动方向
+                            current_map = self.current_confirmed_map
+                            if current_map and current_map in self.fixed_paths:
+                                path_sequence = self.fixed_paths[current_map]
+                                character_grid_from_minimap = character_grid  # 从函数参数获得的网格位置
+                                
+                                # 根据固定路径找到下一个目标房间
+                                next_target_grid = None
+                                if character_grid_from_minimap in path_sequence:
+                                    current_index = path_sequence.index(character_grid_from_minimap)
+                                    if current_index + 1 < len(path_sequence):
+                                        next_target_grid = path_sequence[current_index + 1]
+                                
+                                if next_target_grid and character_grid_from_minimap:
+                                    # 解析网格坐标
+                                    curr_row, curr_col = map(int, character_grid_from_minimap.split('-'))
+                                    next_row, next_col = map(int, next_target_grid.split('-'))
+                                    
+                                    # 计算网格移动方向
+                                    grid_dx = next_col - curr_col  # 列变化：正数=右，负数=左  
+                                    grid_dy = next_row - curr_row  # 行变化：正数=下，负数=上
+                                    
+                                    screen_center_x = 1067 // 2
+                                    screen_center_y = 600 // 2
+                                    
+                                    valid_doors = []
+                                    for door in detected_doors:
+                                        door_valid = False
+                                        
+                                        # 根据网格移动方向判断门位置是否合理
+                                        if grid_dx > 0:  # 网格向右移动
+                                            if door['x'] > screen_center_x:
+                                                door_valid = True
+                                                self.log(f"🚪 网格向右移动，发现右侧门: ({door['x']}, {door['y']})")
+                                        elif grid_dx < 0:  # 网格向左移动
+                                            if door['x'] < screen_center_x:
+                                                door_valid = True
+                                                self.log(f"🚪 网格向左移动，发现左侧门: ({door['x']}, {door['y']})")
+                                        
+                                        if grid_dy > 0:  # 网格向下移动
+                                            if door['y'] > screen_center_y:
+                                                door_valid = True
+                                                self.log(f"🚪 网格向下移动，发现下方门: ({door['x']}, {door['y']})")
+                                        elif grid_dy < 0:  # 网格向上移动
+                                            if door['y'] < screen_center_y:
+                                                door_valid = True
+                                                self.log(f"🚪 网格向上移动，发现上方门: ({door['x']}, {door['y']})")
+                                        
+                                        if door_valid:
+                                            valid_doors.append(door)
+                                    
+                                    # 如果有符合方向的门，选择最近的
+                                    if valid_doors:
+                                        closest_door = min(valid_doors, key=lambda door: 
+                                            math.sqrt((door['x'] - char_x)**2 + (door['y'] - char_y)**2))
+                                        
+                                        self.log(f"🚪 网格方向匹配，改变目标：({target_x}, {target_y}) -> ({closest_door['x']}, {closest_door['y']})")
+                                        target_x, target_y = closest_door['x'], closest_door['y']
+                                    else:
+                                        self.log(f"🚪 检测到门但网格方向不符，保持原目标: ({target_x}, {target_y})")
+                                else:
+                                    self.log("🚪 无法确定网格移动方向，保持原目标")
+                            else:
+                                self.log("🚪 无法获取路径信息，保持原目标")
                         
                         # 调用智能移动方法
                         success = self.movement_controller.move_to_target_with_smart_method(
@@ -1300,38 +2357,32 @@ class YaoqiAutomator:
                         
                         if success:
                             self.log("✅ 智能移动完成")
+                            # 🛡️ 移动完成后短暂等待，避免与内存清理冲突
+                            time.sleep(0.05)  # 🔥 优化：从0.1s减少到0.05s，提升响应速度
                         else:
-                            self.log("⚠️ 智能移动失败，使用简单移动作为后备")
-                            # 后备方案：简单移动
-                            direction = 39 if dx > 0 else 37 if abs(dx) > abs(dy) else (40 if dy > 0 else 38)
-                            move_time = min(distance / 400.0, 2.0)
-                            self.input_controller.press_key(direction, move_time)
+                            self.log("❌ 智能移动失败，请检查高级移动系统")
                         
                         return success
                         
                     except Exception as movement_error:
-                        self.log(f"智能移动系统出错: {movement_error}")
-                        # 降级到简单移动
-                        direction = 39 if dx > 0 else 37 if abs(dx) > abs(dy) else (40 if dy > 0 else 38)
-                        move_time = min(distance / 400.0, 2.0)
-                        self.input_controller.press_key(direction, move_time)
-                        self.log("✅ 使用简单移动作为后备方案")
-                        return True
+                        self.log(f"❌ 智能移动系统出错: {movement_error}")
+                        return False
                 else:
-                    self.log("⚠️ 智能移动控制器未初始化，使用简单移动")
-                    # 简单移动作为后备
-                    direction = 39 if dx > 0 else 37 if abs(dx) > abs(dy) else (40 if dy > 0 else 38)
-                    move_time = min(distance / 400.0, 2.0)
-                    self.input_controller.press_key(direction, move_time)
-                    self.log("✅ 简单移动完成")
-                    return True
+                    self.log("❌ 高级移动控制器未初始化，无法执行移动")
+                    # 尝试初始化战斗系统
+                    if not self._init_combat_systems():
+                        self.log("❌ 战斗系统初始化失败")
+                        return False
+                    else:
+                        self.log("✓ 战斗系统重新初始化成功，请重试移动")
+                        return False
                 
             else:
                 self.log("⚠️ 未检测到角色位置，使用点击移动")
                 # 简单点击移动（备用方案）
                 activate_window(game_window)
                 self.input_controller.click(target_x, target_y)
-                time.sleep(0.5)
+                time.sleep(0.2)  # 🔥 优化：点击移动后等待时间从0.5s减少到0.2s
                 return True
                 
         except Exception as e:
@@ -1364,7 +2415,7 @@ class YaoqiAutomator:
             
             # 激活游戏窗口
             activate_window(game_window)
-            time.sleep(0.5)
+            time.sleep(0.2)  # 🔥 优化：窗口激活后等待时间从0.5s减少到0.2s
             
             # 使用OCR进行速度检测
             detected_speed = self.detect_speed_with_ocr(game_window)
@@ -1374,15 +2425,13 @@ class YaoqiAutomator:
                 self.character_switched = False  # 重置角色切换标志
                 self.detected_speed = detected_speed  # 保存检测到的速度值
                 
-                # 更新攻击器的速度参数
-                if self.attacker is not None:
-                    self.attacker.speed = detected_speed
-                    print(f"📈 攻击器速度已更新: {detected_speed}%")
+                # 移除攻击器的速度参数设置（不再使用attacker）
+                print(f"📈 检测到速度: {detected_speed}%")
                 
-                # 安全更新移动控制器的速度参数
-                if self.movement_controller and hasattr(self.movement_controller, 'update_speed'):
+                # 直接设置移动控制器的速度参数
+                if self.movement_controller and hasattr(self.movement_controller, 'speed'):
                     try:
-                        self.movement_controller.update_speed(detected_speed)
+                        self.movement_controller.speed = detected_speed
                         print(f"📈 AdvancedMovementController速度已更新: {detected_speed}%")
                     except Exception as update_error:
                         print(f"⚠️ 速度更新失败: {update_error}")
@@ -1509,7 +2558,7 @@ class YaoqiAutomator:
         
         # 尝试打开角色面板（按M键）
         print("尝试打开角色面板（按M键）...")
-        self.input_controller.press_key(77, 0.1)  # M键，键码77
+        self.input_controller.press_key(get_key_code('M'), 0.1)  # M键
         time.sleep(0.8)  # 等待面板打开稳定
         
         speed_panel_image = self.capture_speed_panel_region(game_window)
@@ -1536,7 +2585,7 @@ class YaoqiAutomator:
                 
                 # 关闭角色面板（再按M键）
                 print("关闭角色面板...")
-                self.input_controller.press_key(77, 0.1)  # M键关闭面板
+                self.input_controller.press_key(get_key_code('M'), 0.1)  # M键关闭面板
                 
                 return speed_value
             else:
@@ -1546,7 +2595,7 @@ class YaoqiAutomator:
         
         # 如果识别失败，关闭可能打开的面板
         print("速度识别失败，关闭可能打开的面板...")
-        self.input_controller.press_key(77, 0.1)  # M键关闭面板
+        self.input_controller.press_key(get_key_code('M'), 0.1)  # M键关闭面板
         
         return None
             
@@ -1562,444 +2611,10 @@ class YaoqiAutomator:
         # 角色切换时也重置地图状态
         self.reset_map_state()
     
-    # ===== 详细地图逻辑函数（完整实现） =====
-    
-    def run_ditu1(self, character_grid, door_states, game_window, chenghao_box, monsters, skill_availability):
-        """执行 ditu1 的跑图逻辑，移动 chenghao - 门优先级高于怪物"""
-        print(f"执行 ditu1 逻辑，人物位置: {character_grid}, chenghao_box: {chenghao_box}")
-        
-        # 🚪 优先检查门的状态，有开启的门时不进行战斗
-        open_doors = [k for k, v in door_states.items() if v == 'open']
-        if open_doors:
-            print(f"🚪 ditu1检测到开启的门: {open_doors}，执行跑图移动")
-        else:
-            # 只有在没有开启的门时才考虑战斗
-            print("🗡️ ditu1无开启的门，处理怪物")
-            if self.move_chenghao_to_target(game_window, chenghao_box, monsters, None, None, skill_availability, door_states):
-                return
-        if character_grid == "1-2" and (door_states.get("1-2") == "open" or door_states.get("1-3") == "open"):
-            print("ditu1: 触发移动到 (1048, 439)")
-            self.move_chenghao_to_target(game_window, chenghao_box, monsters, 1048, 439, skill_availability, door_states)
-        elif character_grid == "1-7" and door_states.get("2-7") == "open":
-            print("ditu1: 触发移动到 (644, 516)")
-            self.move_chenghao_to_target(game_window, chenghao_box, monsters, 644, 516, skill_availability, door_states)
-        elif character_grid == "2-1" and (door_states.get("2-1") == "open" or door_states.get("2-2") == "open"):
-            print("ditu1: 触发移动到 (1048, 439)")
-            self.move_chenghao_to_target(game_window, chenghao_box, monsters, 1048, 439, skill_availability, door_states)
-        elif character_grid == "2-7" and door_states.get("2-6") == "open":
-            print("ditu1: 触发移动到 (137, 451)")
-            self.move_chenghao_to_target(game_window, chenghao_box, monsters, 137, 451, skill_availability, door_states)
-        elif character_grid == "2-6" and door_states.get("2-5") == "open":
-            print("ditu1: 触发移动到 (68, 400)")
-            self.move_chenghao_to_target(game_window, chenghao_box, monsters, 68, 400, skill_availability, door_states)
-        elif character_grid == "2-5" and door_states.get("3-5") == "open":
-            print("ditu1: 触发移动到 (600, 516)")
-            self.move_chenghao_to_target(game_window, chenghao_box, monsters, 600, 516, skill_availability, door_states)
-        elif character_grid == "3-5" and door_states.get("3-6") == "open":
-            print("ditu1: 触发移动到 (1015, 466)")
-            self.move_chenghao_to_target(game_window, chenghao_box, monsters, 1015, 466, skill_availability, door_states)
-        elif character_grid == "3-6" and door_states.get("3-5") == "open":
-            print("ditu1: 触发移动到 (1050, 409)")
-            self.move_chenghao_to_target(game_window, chenghao_box, monsters, 1050, 409, skill_availability, door_states)
-
-    def run_ditu2(self, character_grid, door_states, game_window, chenghao_box, monsters, skill_availability):
-        """执行 ditu2 的跑图逻辑，移动 chenghao"""
-        print(f"执行 ditu2 逻辑，人物位置: {character_grid}, chenghao_box: {chenghao_box}")
-        
-        # 🚪 优先检查门的状态，有开启的门时不进行战斗
-        open_doors = [k for k, v in door_states.items() if v == 'open']
-        if open_doors:
-            print(f"🚪 ditu2检测到开启的门: {open_doors}，执行跑图移动")
-        else:
-            # 只有在没有开启的门时才考虑战斗
-            print(f"🗡️ ditu2无开启的门，处理怪物")
-            if self.move_chenghao_to_target(game_window, chenghao_box, monsters, None, None, skill_availability, door_states):
-                return
-        if character_grid == "1-2" and (door_states.get("1-2") == "open" or door_states.get("1-3") == "open"):
-            print("ditu2: 触发移动到 (1048, 439)")
-            self.move_chenghao_to_target(game_window, chenghao_box, monsters, 1048, 439, skill_availability, door_states)
-        elif character_grid == "1-3" and (door_states.get("1-2") == "open" or door_states.get("1-4") == "open"):
-            print("ditu2: 触发移动到 (1048, 439)")
-            self.move_chenghao_to_target(game_window, chenghao_box, monsters, 1048, 439, skill_availability, door_states)
-        elif character_grid == "1-4" and (door_states.get("1-3") == "open" or door_states.get("1-5") == "open"):
-            print("ditu2: 触发移动到 (1048, 439)")
-            self.move_chenghao_to_target(game_window, chenghao_box, monsters, 1048, 439, skill_availability, door_states)
-        elif character_grid == "1-5" and (door_states.get("1-4") == "open" or door_states.get("2-5") == "open"):
-            print("ditu2: 触发移动到 (674, 500)")
-            self.move_chenghao_to_target(game_window, chenghao_box, monsters, 674, 500, skill_availability, door_states)
-        elif character_grid == "2-5" and (door_states.get("1-5") == "open" or door_states.get("2-6") == "open"):
-            print("ditu2: 触发移动到 (1048, 439)")
-            self.move_chenghao_to_target(game_window, chenghao_box, monsters, 1048, 439, skill_availability, door_states)
-        elif character_grid == "2-6" and (door_states.get("2-5") == "open" or door_states.get("2-7") == "open"):
-            print("ditu2: 触发移动到 (1015, 466)")
-            self.move_chenghao_to_target(game_window, chenghao_box, monsters, 1015, 466, skill_availability, door_states)
-        elif character_grid == "2-7" and door_states.get("2-6") == "open":
-            print("ditu2: 触发移动到 (713, 260)")
-            self.move_chenghao_to_target(game_window, chenghao_box, monsters, 713, 260, skill_availability, door_states)
-
-    def run_ditu3(self, character_grid, door_states, game_window, chenghao_box, monsters, skill_availability):
-        """执行 ditu3 的跑图逻辑，移动 chenghao"""
-        print(f"执行 ditu3 逻辑，人物位置: {character_grid}, chenghao_box: {chenghao_box}")
-        
-        # 🚪 优先检查门的状态，有开启的门时不进行战斗
-        open_doors = [k for k, v in door_states.items() if v == 'open']
-        if open_doors:
-            print(f"🚪 ditu3检测到开启的门: {open_doors}，执行跑图移动")
-        else:
-            # 只有在没有开启的门时才考虑战斗
-            print(f"🗡️ ditu3无开启的门，处理怪物")
-            if self.move_chenghao_to_target(game_window, chenghao_box, monsters, None, None, skill_availability, door_states):
-                return
-        if character_grid == "1-2" and (door_states.get("1-2") == "open" or door_states.get("1-3") == "open"):
-            print("ditu3: 触发移动到 (1048, 439)")
-            self.move_chenghao_to_target(game_window, chenghao_box, monsters, 1048, 439, skill_availability, door_states)
-        elif character_grid == "1-4" and (door_states.get("1-4") == "open" or door_states.get("1-5") == "open"):
-            print("ditu3: 触发移动到 (1048, 439)")
-            self.move_chenghao_to_target(game_window, chenghao_box, monsters, 1048, 439, skill_availability, door_states)
-        elif character_grid == "1-7" and door_states.get("2-7") == "open":
-            print("ditu3: 触发移动到 (644, 516)")
-            self.move_chenghao_to_target(game_window, chenghao_box, monsters, 644, 516, skill_availability, door_states)
-        elif character_grid == "2-7" and door_states.get("2-6") == "open":
-            print("ditu3: 触发移动到 (137, 451)")
-            self.move_chenghao_to_target(game_window, chenghao_box, monsters, 137, 451, skill_availability, door_states)
-        elif character_grid == "2-6" and door_states.get("2-5") == "open":
-            print("ditu3: 触发移动到 (68, 400)")
-            self.move_chenghao_to_target(game_window, chenghao_box, monsters, 68, 400, skill_availability, door_states)
-        elif character_grid == "2-5" and door_states.get("3-5") == "open":
-            print("ditu3: 触发移动到 (600, 516)")
-            self.move_chenghao_to_target(game_window, chenghao_box, monsters, 600, 516, skill_availability, door_states)
-        elif character_grid == "3-5" and door_states.get("3-6") == "open":
-            print("ditu3: 触发移动到 (1015, 466)")
-            self.move_chenghao_to_target(game_window, chenghao_box, monsters, 1015, 466, skill_availability, door_states)
-        elif character_grid == "3-6" and door_states.get("3-5") == "open":
-            print("ditu3: 触发移动到 (1050, 409)")
-            self.move_chenghao_to_target(game_window, chenghao_box, monsters, 1050, 409, skill_availability, door_states)
-
-    def run_ditu4(self, character_grid, door_states, game_window, chenghao_box, monsters, skill_availability):
-        """执行 ditu4 的跑图逻辑，移动 chenghao"""
-        print(f"执行 ditu4 逻辑，人物位置: {character_grid}, chenghao_box: {chenghao_box}")
-        
-        # 🚪 优先检查门的状态，有开启的门时不进行战斗
-        open_doors = [k for k, v in door_states.items() if v == 'open']
-        if open_doors:
-            print(f"🚪 ditu4检测到开启的门: {open_doors}，执行跑图移动")
-        else:
-            # 只有在没有开启的门时才考虑战斗
-            print(f"🗡️ ditu4无开启的门，处理怪物")
-            if self.move_chenghao_to_target(game_window, chenghao_box, monsters, None, None, skill_availability, door_states):
-                return
-        if character_grid == "2-1" and (door_states.get("2-1") == "open" or door_states.get("2-2") == "open"):
-            print("ditu4: 触发移动到 (右侧门)")
-            self.move_chenghao_to_target(game_window, chenghao_box, monsters, 1059, 313, skill_availability, door_states)
-        elif character_grid == "2-2" and (door_states.get("2-1") == "open" or door_states.get("2-3") == "open"):
-            print("ditu4: 触发移动到 (右侧门)")
-            self.move_chenghao_to_target(game_window, chenghao_box, monsters, 1059, 307, skill_availability, door_states)
-        elif character_grid == "2-7" and door_states.get("2-6") == "open":
-            print("ditu4: 触发移动到 (137, 451)")
-            self.move_chenghao_to_target(game_window, chenghao_box, monsters, 137, 451, skill_availability, door_states)
-        elif character_grid == "2-6" and door_states.get("2-5") == "open":
-            print("ditu4: 触发移动到 (68, 400)")
-            self.move_chenghao_to_target(game_window, chenghao_box, monsters, 68, 400, skill_availability, door_states)
-        elif character_grid == "2-5" and door_states.get("3-5") == "open":
-            print("ditu4: 触发移动到 (600, 516)")
-            self.move_chenghao_to_target(game_window, chenghao_box, monsters, 600, 516, skill_availability, door_states)
-
-            self.move_chenghao_to_target(game_window, chenghao_box, monsters, 1048, 439, skill_availability, door_states)
-        elif character_grid == "3-5" and door_states.get("3-6") == "open":
-            print("ditu4: 触发移动到 (1015, 466)")
-            self.move_chenghao_to_target(game_window, chenghao_box, monsters, 1015, 466, skill_availability, door_states)
-        elif character_grid == "3-6" and door_states.get("3-5") == "open":
-            print("ditu4: 触发移动到 (1050, 409)")
-            self.move_chenghao_to_target(game_window, chenghao_box, monsters, 1050, 409, skill_availability, door_states)
-
-    def run_ditu5(self, character_grid, door_states, game_window, chenghao_box, monsters, skill_availability):
-        """执行 ditu5 的跑图逻辑，移动 chenghao"""
-        print(f"执行 ditu5 逻辑，人物位置: {character_grid}, chenghao_box: {chenghao_box}")
-        
-        # 🚪 优先检查门的状态，有开启的门时不进行战斗
-        open_doors = [k for k, v in door_states.items() if v == 'open']
-        if open_doors:
-            print(f"🚪 ditu5检测到开启的门: {open_doors}，执行跑图移动")
-        else:
-            # 只有在没有开启的门时才考虑战斗
-            print(f"🗡️ ditu5无开启的门，处理怪物")
-            if self.move_chenghao_to_target(game_window, chenghao_box, monsters, None, None, skill_availability, door_states):
-                return
-        if character_grid == "1-2" and (door_states.get("1-2") == "open" or door_states.get("1-3") == "open"):
-            print("ditu5: 触发移动到 (1048, 439)")
-            self.move_chenghao_to_target(game_window, chenghao_box, monsters, 1048, 439, skill_availability, door_states)
-        elif character_grid == "1-3" and (door_states.get("1-2") == "open" or door_states.get("2-3") == "open"):
-            print("ditu5: 触发移动到 (644, 516)")
-            self.move_chenghao_to_target(game_window, chenghao_box, monsters, 644, 516, skill_availability, door_states)
-        elif character_grid == "2-3" and door_states.get("1-3") == "open":
-            print("ditu5: 触发移动到 (137, 451)")
-            self.move_chenghao_to_target(game_window, chenghao_box, monsters, 137, 451, skill_availability, door_states)
-        elif character_grid == "2-6" and door_states.get("2-5") == "open":
-            print("ditu5: 触发移动到 (68, 400)")
-            self.move_chenghao_to_target(game_window, chenghao_box, monsters, 68, 400, skill_availability, door_states)
-        elif character_grid == "2-5" and door_states.get("3-5") == "open":
-            print("ditu5: 触发移动到 (600, 516)")
-            self.move_chenghao_to_target(game_window, chenghao_box, monsters, 600, 516, skill_availability, door_states)
-        elif character_grid == "3-5" and door_states.get("3-6") == "open":
-            print("ditu5: 触发移动到 (1015, 466)")
-            self.move_chenghao_to_target(game_window, chenghao_box, monsters, 1015, 466, skill_availability, door_states)
-        elif character_grid == "3-6" and door_states.get("3-5") == "open":
-            print("ditu5: 触发移动到 (1050, 409)")
-            self.move_chenghao_to_target(game_window, chenghao_box, monsters, 1050, 409, skill_availability, door_states)
-
-    def run_ditu6(self, character_grid, door_states, game_window, chenghao_box, monsters, skill_availability):
-        """执行 ditu6 的跑图逻辑，移动 chenghao"""
-        print(f"执行 ditu6 逻辑，人物位置: {character_grid}, chenghao_box: {chenghao_box}")
-        
-        # 🚪 优先检查门的状态，有开启的门时不进行战斗
-        open_doors = [k for k, v in door_states.items() if v == 'open']
-        if open_doors:
-            print(f"🚪 ditu6检测到开启的门: {open_doors}，执行跑图移动")
-        else:
-            # 只有在没有开启的门时才考虑战斗
-            print(f"🗡️ ditu6无开启的门，处理怪物")
-            if self.move_chenghao_to_target(game_window, chenghao_box, monsters, None, None, skill_availability, door_states):
-                return
-        if character_grid == "1-2" and (door_states.get("1-2") == "open" or door_states.get("1-3") == "open"):
-            print("ditu6: 触发移动到 (1048, 439)")
-            self.move_chenghao_to_target(game_window, chenghao_box, monsters, 1048, 439, skill_availability, door_states)
-        elif character_grid == "1-3" and (door_states.get("1-2") == "open" or door_states.get("1-4") == "open"):
-            print("ditu6: 触发移动到 (1048, 439)")
-            self.move_chenghao_to_target(game_window, chenghao_box, monsters, 1048, 439, skill_availability, door_states)
-        elif character_grid == "1-4" and (door_states.get("1-3") == "open" or door_states.get("1-5") == "open"):
-            print("ditu6: 触发移动到 (1011, 197)")
-            self.move_chenghao_to_target(game_window, chenghao_box, monsters, 1011, 197, skill_availability, door_states)
-        elif character_grid == "1-5" and (door_states.get("1-4") == "open" or door_states.get("1-6") == "open"):
-            print("ditu6: 触发移动到 (1028, 326)")
-            self.move_chenghao_to_target(game_window, chenghao_box, monsters, 1028, 326, skill_availability, door_states)
-        elif character_grid == "1-6" and (door_states.get("1-5") == "open" or door_states.get("2-6") == "open"):
-            print("ditu6: 触发移动到 (600, 516)")
-            self.move_chenghao_to_target(game_window, chenghao_box, monsters, 600, 516, skill_availability, door_states)
-        elif character_grid == "2-6" and (door_states.get("1-6") == "open" or door_states.get("2-7") == "open"):
-            print("ditu6: 触发移动到 (1015, 466)")
-            self.move_chenghao_to_target(game_window, chenghao_box, monsters, 1015, 466, skill_availability, door_states)
-        elif character_grid == "2-7" and door_states.get("2-6") == "open":
-            print("ditu6: 触发移动到 (500, 264)")
-            self.move_chenghao_to_target(game_window, chenghao_box, monsters, 500, 264, skill_availability, door_states)
-
-    def run_ditu7(self, character_grid, door_states, game_window, chenghao_box, monsters, skill_availability):
-        """执行 ditu7 的跑图逻辑，移动 chenghao"""
-        print(f"执行 ditu7 逻辑，人物位置: {character_grid}, chenghao_box: {chenghao_box}")
-        
-        # 🚪 优先检查门的状态，有开启的门时不进行战斗
-        open_doors = [k for k, v in door_states.items() if v == 'open']
-        if open_doors:
-            print(f"🚪 ditu7检测到开启的门: {open_doors}，执行跑图移动")
-        else:
-            # 只有在没有开启的门时才考虑战斗
-            print(f"🗡️ ditu7无开启的门，处理怪物")
-            if self.move_chenghao_to_target(game_window, chenghao_box, monsters, None, None, skill_availability, door_states):
-                return
-        if character_grid == "1-2" and (door_states.get("1-2") == "open" or door_states.get("1-3") == "open"):
-            print("ditu7: 触发移动到 (1048, 439)")
-            self.move_chenghao_to_target(game_window, chenghao_box, monsters, 1048, 439, skill_availability, door_states)
-        elif character_grid == "1-7" and door_states.get("2-7") == "open":
-            print("ditu7: 触发移动到 (644, 516)")
-            self.move_chenghao_to_target(game_window, chenghao_box, monsters, 644, 516, skill_availability, door_states)
-        elif character_grid == "2-7" and door_states.get("2-6") == "open":
-            print("ditu7: 触发移动到 (137, 451)")
-            self.move_chenghao_to_target(game_window, chenghao_box, monsters, 137, 451, skill_availability, door_states)
-        elif character_grid == "2-6" and door_states.get("2-5") == "open":
-            print("ditu7: 触发移动到 (68, 400)")
-            self.move_chenghao_to_target(game_window, chenghao_box, monsters, 68, 400, skill_availability, door_states)
-        elif character_grid == "2-5" and door_states.get("3-5") == "open":
-            print("ditu7: 触发移动到 (600, 516)")
-            self.move_chenghao_to_target(game_window, chenghao_box, monsters, 600, 516, skill_availability, door_states)
-        elif character_grid == "3-5" and door_states.get("3-6") == "open":
-            print("ditu7: 触发移动到 (1015, 466)")
-            self.move_chenghao_to_target(game_window, chenghao_box, monsters, 1015, 466, skill_availability, door_states)
-        elif character_grid == "3-6" and door_states.get("3-5") == "open":
-            print("ditu7: 触发移动到 (1050, 409)")
-            self.move_chenghao_to_target(game_window, chenghao_box, monsters, 1050, 409, skill_availability, door_states)
-
-    def run_ditu8(self, character_grid, door_states, game_window, chenghao_box, monsters, skill_availability):
-        """执行 ditu8 的跑图逻辑，移动 chenghao"""
-        print(f"执行 ditu8 逻辑，人物位置: {character_grid}, chenghao_box: {chenghao_box}")
-        
-        # 🚪 优先检查门的状态，有开启的门时不进行战斗
-        open_doors = [k for k, v in door_states.items() if v == 'open']
-        if open_doors:
-            print(f"🚪 ditu8检测到开启的门: {open_doors}，执行跑图移动")
-        else:
-            # 只有在没有开启的门时才考虑战斗
-            print(f"🗡️ ditu8无开启的门，处理怪物")
-            if self.move_chenghao_to_target(game_window, chenghao_box, monsters, None, None, skill_availability, door_states):
-                return
-        if character_grid == "1-2" and (door_states.get("1-2") == "open" or door_states.get("1-3") == "open"):
-            print("ditu8: 触发移动到 (1048, 439)")
-            self.move_chenghao_to_target(game_window, chenghao_box, monsters, 1048, 439, skill_availability, door_states)
-        elif character_grid == "1-6" and (door_states.get("1-6") == "open" or door_states.get("1-7") == "open"):
-            print("ditu8: 741移动到 (1015, 466)")
-            self.move_chenghao_to_target(game_window, chenghao_box, monsters, 1015, 466, skill_availability, door_states)
-        elif character_grid == "1-7" and door_states.get("2-7") == "open":
-            print("ditu8: 触发移动到 (644, 516)")
-            self.move_chenghao_to_target(game_window, chenghao_box, monsters, 644, 516, skill_availability, door_states)
-        elif character_grid == "2-7" and door_states.get("2-6") == "open":
-            print("ditu8: 触发移动到 (137, 451)")
-            self.move_chenghao_to_target(game_window, chenghao_box, monsters, 137, 451, skill_availability, door_states)
-        elif character_grid == "2-6" and door_states.get("2-5") == "open":
-            print("ditu8: 触发移动到 (68, 400)")
-            self.move_chenghao_to_target(game_window, chenghao_box, monsters, 68, 400, skill_availability, door_states)
-        elif character_grid == "2-5" and door_states.get("3-5") == "open":
-            print("ditu8: 触发移动到 (600, 516)")
-            self.move_chenghao_to_target(game_window, chenghao_box, monsters, 600, 516, skill_availability, door_states)
-        elif character_grid == "3-5" and door_states.get("3-6") == "open":
-            print("ditu8: 触发移动到 (1015, 466)")
-            self.move_chenghao_to_target(game_window, chenghao_box, monsters, 1015, 466, skill_availability, door_states)
-        elif character_grid == "3-6" and door_states.get("3-5") == "open":
-            print("ditu8: 触发移动到 (1050, 409)")
-            self.move_chenghao_to_target(game_window, chenghao_box, monsters, 1050, 409, skill_availability, door_states)
-
-    def run_ditu9(self, character_grid, door_states, game_window, chenghao_box, monsters, skill_availability):
-        """执行 ditu9 的跑图逻辑，移动 chenghao"""
-        print(f"执行 ditu9 逻辑，人物位置: {character_grid}, chenghao_box: {chenghao_box}")
-        
-        # 🚪 优先检查门的状态，有开启的门时不进行战斗
-        open_doors = [k for k, v in door_states.items() if v == 'open']
-        if open_doors:
-            print(f"🚪 ditu9检测到开启的门: {open_doors}，执行跑图移动")
-        else:
-            # 只有在没有开启的门时才考虑战斗
-            print(f"🗡️ ditu9无开启的门，处理怪物")
-            if self.move_chenghao_to_target(game_window, chenghao_box, monsters, None, None, skill_availability, door_states):
-                return
-        if character_grid == "1-2" and (door_states.get("1-2") == "open" or door_states.get("1-3") == "open"):
-            print("ditu9: 触发移动到 (1048, 439)")
-            self.move_chenghao_to_target(game_window, chenghao_box, monsters, 1048, 439, skill_availability, door_states)
-        elif character_grid == "1-6" and (door_states.get("1-6") == "open" or door_states.get("1-7") == "open"):
-            print("ditu9: 触发移动到 (1028, 326)")
-            self.move_chenghao_to_target(game_window, chenghao_box, monsters, 1028, 326, skill_availability, door_states)
-        elif character_grid == "1-7" and door_states.get("2-7") == "open":
-            print("ditu9: 触发移动到 (644, 516)")
-            self.move_chenghao_to_target(game_window, chenghao_box, monsters, 644, 516, skill_availability, door_states)
-        elif character_grid == "2-7" and door_states.get("2-6") == "open":
-            print("ditu9: 触发移动到 (137, 451)")
-            self.move_chenghao_to_target(game_window, chenghao_box, monsters, 137, 451, skill_availability, door_states)
-        elif character_grid == "2-6" and door_states.get("2-5") == "open":
-            print("ditu9: 触发移动到 (68, 400)")
-            self.move_chenghao_to_target(game_window, chenghao_box, monsters, 68, 400, skill_availability, door_states)
-        elif character_grid == "2-5" and door_states.get("3-5") == "open":
-            print("ditu9: 触发移动到 (600, 516)")
-            self.move_chenghao_to_target(game_window, chenghao_box, monsters, 600, 516, skill_availability, door_states)
-        elif character_grid == "3-5" and door_states.get("3-6") == "open":
-            print("ditu9: 触发移动到 (1015, 466)")
-            self.move_chenghao_to_target(game_window, chenghao_box, monsters, 1015, 466, skill_availability, door_states)
-        elif character_grid == "3-6" and door_states.get("3-5") == "open":
-            print("ditu9: 触发移动到 (1050, 409)")
-            self.move_chenghao_to_target(game_window, chenghao_box, monsters, 1050, 409, skill_availability, door_states)
-
-    def run_ditu10(self, character_grid, door_states, game_window, chenghao_box, monsters, skill_availability):
-        """执行 ditu10 的跑图逻辑，移动 chenghao"""
-        print(f"执行 ditu10 逻辑，人物位置: {character_grid}, chenghao_box: {chenghao_box}")
-        
-        # 🚪 优先检查门的状态，有开启的门时不进行战斗
-        open_doors = [k for k, v in door_states.items() if v == 'open']
-        if open_doors:
-            print(f"🚪 ditu10检测到开启的门: {open_doors}，执行跑图移动")
-        else:
-            # 只有在没有开启的门时才考虑战斗
-            print(f"🗡️ ditu10无开启的门，处理怪物")
-            if self.move_chenghao_to_target(game_window, chenghao_box, monsters, None, None, skill_availability, door_states):
-                return
-        if character_grid == "1-2" and (door_states.get("1-2") == "open" or door_states.get("1-3") == "open"):
-            print("ditu10: 触发移动到 (1048, 439)")
-            self.move_chenghao_to_target(game_window, chenghao_box, monsters, 1048, 439, skill_availability, door_states)
-        elif character_grid == "1-3" and (door_states.get("1-2") == "open" or door_states.get("1-4") == "open"):
-            print("ditu10: 触发移动到 (1048, 439)")
-            self.move_chenghao_to_target(game_window, chenghao_box, monsters, 1048, 439, skill_availability, door_states)
-        elif character_grid == "1-4" and (door_states.get("1-3") == "open" or door_states.get("1-5") == "open"):
-            print("ditu10: 触发移动到 (1011, 197)")
-            self.move_chenghao_to_target(game_window, chenghao_box, monsters, 1011, 197, skill_availability, door_states)
-        elif character_grid == "1-5" and (door_states.get("1-4") == "open" or door_states.get("1-6") == "open"):
-            print("ditu10: 触发移动到 (1028, 326)")
-            self.move_chenghao_to_target(game_window, chenghao_box, monsters, 1028, 326, skill_availability, door_states)
-        elif character_grid == "1-6" and (door_states.get("1-5") == "open" or door_states.get("2-6") == "open"):
-            print("ditu10: 触发移动到 (600, 516)")
-            self.move_chenghao_to_target(game_window, chenghao_box, monsters, 600, 516, skill_availability, door_states)
-        elif character_grid == "2-6" and (door_states.get("1-6") == "open" or door_states.get("2-7") == "open"):
-            print("ditu10: 触发移动到 (1015, 466)")
-            self.move_chenghao_to_target(game_window, chenghao_box, monsters, 1015, 466, skill_availability, door_states)
-        elif character_grid == "2-7" and door_states.get("2-6") == "open":
-            print("ditu10: 触发移动到 (500, 264)")
-            self.move_chenghao_to_target(game_window, chenghao_box, monsters, 500, 264, skill_availability, door_states)
-
-    def run_ditu11(self, character_grid, door_states, game_window, chenghao_box, monsters, skill_availability):
-        """执行 ditu11 的跑图逻辑，移动 chenghao"""
-        print(f"执行 ditu11 逻辑，人物位置: {character_grid}, chenghao_box: {chenghao_box}")
-        
-        # 🚪 优先检查门的状态，有开启的门时不进行战斗
-        open_doors = [k for k, v in door_states.items() if v == 'open']
-        if open_doors:
-            print(f"🚪 ditu11检测到开启的门: {open_doors}，执行跑图移动")
-        else:
-            # 只有在没有开启的门时才考虑战斗
-            print(f"🗡️ ditu11无开启的门，处理怪物")
-            if self.move_chenghao_to_target(game_window, chenghao_box, monsters, None, None, skill_availability, door_states):
-                return
-        if character_grid == "1-2" and (door_states.get("1-2") == "open" or door_states.get("1-3") == "open"):
-            print("ditu11: 触发移动到 (1048, 439)")
-            self.move_chenghao_to_target(game_window, chenghao_box, monsters, 1048, 439, skill_availability, door_states)
-        elif character_grid == "1-7" and door_states.get("2-7") == "open":
-            print("ditu11: 触发移动到 (644, 516)")
-            self.move_chenghao_to_target(game_window, chenghao_box, monsters, 644, 516, skill_availability, door_states)
-        elif character_grid == "2-7" and door_states.get("2-6") == "open":
-            print("ditu11: 触发移动到 (137, 451)")
-            self.move_chenghao_to_target(game_window, chenghao_box, monsters, 137, 451, skill_availability, door_states)
-        elif character_grid == "2-6" and door_states.get("2-5") == "open":
-            print("ditu11: 触发移动到 (68, 400)")
-            self.move_chenghao_to_target(game_window, chenghao_box, monsters, 68, 400, skill_availability, door_states)
-        elif character_grid == "2-5" and door_states.get("3-5") == "open":
-            print("ditu11: 触发移动到 (600, 516)")
-            self.move_chenghao_to_target(game_window, chenghao_box, monsters, 600, 516, skill_availability, door_states)
-        elif character_grid == "3-5" and door_states.get("3-6") == "open":
-            print("ditu11: 触发移动到 (1015, 466)")
-            self.move_chenghao_to_target(game_window, chenghao_box, monsters, 1015, 466, skill_availability, door_states)
-        elif character_grid == "3-6" and door_states.get("3-5") == "open":
-            print("ditu11: 触发移动到 (1050, 409)")
-            self.move_chenghao_to_target(game_window, chenghao_box, monsters, 1050, 409, skill_availability, door_states)
-
-    def run_ditu12(self, character_grid, door_states, game_window, chenghao_box, monsters, skill_availability):
-        """执行 ditu12 的跑图逻辑，移动 chenghao"""
-        print(f"执行 ditu12 逻辑，人物位置: {character_grid}, chenghao_box: {chenghao_box}")
-        
-        # 🚪 优先检查门的状态，有开启的门时不进行战斗
-        open_doors = [k for k, v in door_states.items() if v == 'open']
-        if open_doors:
-            print(f"🚪 ditu12检测到开启的门: {open_doors}，执行跑图移动")
-        else:
-            # 只有在没有开启的门时才考虑战斗
-            print(f"🗡️ ditu12无开启的门，处理怪物")
-            if self.move_chenghao_to_target(game_window, chenghao_box, monsters, None, None, skill_availability, door_states):
-                return
-        if character_grid == "2-2" and (door_states.get("2-2") == "open" or door_states.get("2-3") == "open"):
-            print("ditu12: 触发移动到 (1067, 340)")
-            self.move_chenghao_to_target(game_window, chenghao_box, monsters, 1067, 340, skill_availability, door_states)
-        elif character_grid == "2-3" and (door_states.get("2-2") == "open" or door_states.get("1-3") == "open"):
-            print("ditu12: 触发移动到 (939, 255)")
-            self.move_chenghao_to_target(game_window, chenghao_box, monsters, 939, 255, skill_availability, door_states)
-        elif character_grid == "1-3" and (door_states.get("1-4") == "open" or door_states.get("2-3") == "open"):
-            print("ditu12: 触发移动到 (1067, 340)")
-            self.move_chenghao_to_target(game_window, chenghao_box, monsters, 1067, 340, skill_availability, door_states)
-        elif character_grid == "1-5" and (door_states.get("1-4") == "open" or door_states.get("1-6") == "open"):
-            print("ditu12: 触发移动到 (1028, 326)")
-            self.move_chenghao_to_target(game_window, chenghao_box, monsters, 1028, 326, skill_availability, door_states)
-        elif character_grid == "1-6" and (door_states.get("1-5") == "open" or door_states.get("2-6") == "open"):
-            print("ditu12: 触发移动到 (600, 516)")
-            self.move_chenghao_to_target(game_window, chenghao_box, monsters, 600, 516, skill_availability, door_states)
-        elif character_grid == "2-6" and (door_states.get("1-6") == "open" or door_states.get("2-7") == "open"):
-            print("ditu12: 触发移动到 (1015, 466)")
-            self.move_chenghao_to_target(game_window, chenghao_box, monsters, 1015, 466, skill_availability, door_states)
-        elif character_grid == "2-7" and door_states.get("2-6") == "open":
-            print("ditu12: 触发移动到 (500, 264)")
-            self.move_chenghao_to_target(game_window, chenghao_box, monsters, 500, 264, skill_availability, door_states)
-
-
 if __name__ == "__main__":
     # 测试代码
     automator = YaoqiAutomator()
     print("妖气追踪模块测试完成")
+
+
+

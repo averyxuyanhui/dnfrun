@@ -1,37 +1,15 @@
 """
 singletons.py - 全局单例管理器
-确保ActionController和YaoqiAttacker在整个应用中只创建一次
+确保YaoqiAttacker在整个应用中只创建一次
 """
 
 class GlobalSingletons:
     """全局单例管理器"""
     
-    _action_controller = None
     _yaoqi_attacker = None
     _yolo_model = None
     _initialized = False
-    _enabled = False  # 新增：控制是否允许创建实例
-    
-    @classmethod
-    def get_action_controller(cls):
-        """获取ActionController单例"""
-        if not cls._enabled:
-            print("⚠️  单例管理器未启用，无法创建ActionController实例")
-            return None
-        if cls._action_controller is None:
-            print("⚡ 首次创建ActionController全局单例")
-            from actions import ActionController
-            
-            # 确保YOLO模型先加载，让ActionController使用它
-            if cls._yolo_model is None:
-                print("📋 先加载全局YOLO模型...")
-                cls.get_yolo_model()
-            
-            # ActionController使用共享的YOLO模型
-            print("📋 ActionController使用全局共享YOLO模型")
-            cls._action_controller = ActionController(yolo_model=cls._yolo_model)
-            print("✅ ActionController全局单例创建完成")
-        return cls._action_controller
+    _enabled = False  # 控制是否允许创建实例
     
     @classmethod
     def get_yaoqi_attacker(cls):
@@ -41,7 +19,7 @@ class GlobalSingletons:
             return None
         if cls._yaoqi_attacker is None:
             print("⚡ 首次创建YaoqiAttacker全局单例")
-            from yaoqi_attack import YaoqiAttacker
+            from actions import YaoqiAttacker
             
             # 如果YOLO模型已经加载，共享它
             if cls._yolo_model is not None:
@@ -90,7 +68,6 @@ class GlobalSingletons:
             return
         if not cls._initialized:
             print("🚀 初始化所有全局单例...")
-            cls.get_action_controller()
             cls.get_yaoqi_attacker() 
             cls.get_yolo_model()
             cls._initialized = True
@@ -100,17 +77,12 @@ class GlobalSingletons:
     def reset_all(cls):
         """重置所有单例（测试用）"""
         print("🔄 重置所有全局单例")
-        cls._action_controller = None
         cls._yaoqi_attacker = None
         cls._yolo_model = None
         cls._initialized = False
 
 
 # 便捷的全局函数
-def get_action_controller():
-    """获取ActionController单例的便捷函数"""
-    return GlobalSingletons.get_action_controller()
-
 def get_yaoqi_attacker():
     """获取YaoqiAttacker单例的便捷函数"""
     return GlobalSingletons.get_yaoqi_attacker()

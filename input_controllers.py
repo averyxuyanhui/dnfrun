@@ -17,6 +17,30 @@ def get_random_delay():
     return round(random.uniform(0.1311, 0.1511), 4)
 
 
+def get_key_code(key):
+    """获取键码映射 - 统一的键码映射函数"""
+    key_map = {
+        # 字母和数字键
+        'A': 65, 'B': 66, 'C': 67, 'D': 68, 'E': 69, 'F': 70, 'G': 71, 'H': 72,
+        'I': 73, 'J': 74, 'K': 75, 'L': 76, 'M': 77, 'N': 78, 'O': 79, 'P': 80,
+        'Q': 81, 'R': 82, 'S': 83, 'T': 84, 'U': 85, 'V': 86, 'W': 87, 'X': 88,
+        'Y': 89, 'Z': 90,
+        '0': 48, '1': 49, '2': 50, '3': 51, '4': 52, '5': 53, '6': 54, '7': 55,
+        '8': 56, '9': 57,
+        
+        # 特殊键
+        'N': 78, 'ESC': 27, 'ESCAPE': 27, 'ENTER': 13, 'SPACE': 32,
+        'LEFT': 37, 'UP': 38, 'RIGHT': 39, 'DOWN': 40,
+        'CTRL': 17, 'ALT': 18, 'SHIFT': 16, 'TAB': 9,
+        
+        # 功能键
+        'F1': 112, 'F2': 113, 'F3': 114, 'F4': 115, 'F5': 116,
+        'F6': 117, 'F7': 118, 'F8': 119, 'F9': 120, 'F10': 121,
+        'F11': 122, 'F12': 123,
+    }
+    return key_map.get(key.upper(), ord(key.upper()))
+
+
 class InputController:
     """输入控制器基类"""
     
@@ -50,6 +74,7 @@ class DefaultInputController(InputController):
                 40: Key.down,      # Down
                 32: Key.space,     # Space
                 17: Key.ctrl_l,    # Ctrl (左 Ctrl，使用 Key.ctrl_l)
+                18: Key.alt_l,     # Alt (左 Alt，添加到映射表)
                 78: 'n',           # N
                 27: Key.esc,       # ESC
             }

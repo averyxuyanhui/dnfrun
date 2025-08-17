@@ -28,13 +28,13 @@ class SpeedCalculator:
     def __init__(self):
         """初始化速度计算器 - 参考advanced_movement.py的方向性速度"""
         # 参考advanced_movement.py中的方向性速度设置
-        self.X_SPEED = 480  # x轴速度480像素每秒
-        self.Y_SPEED = 168  # y轴速度168像素每秒  
-        self.DIAGONAL_SPEED = 300  # 斜向速度300像素每秒
+        self.X_SPEED = 256  # x轴速度256像素每秒
+        self.Y_SPEED = 88   # y轴速度88像素每秒  
+        self.DIAGONAL_SPEED = 150  # 斜向速度150像素每秒
         
         # 保持向后兼容的基础速度
-        self.BASE_RUNNING_SPEED = 480   # 与X_SPEED保持一致
-        self.BASE_WALKING_SPEED = 300   # 参考DIAGONAL_SPEED
+        self.BASE_RUNNING_SPEED = 256   # 与X_SPEED保持一致
+        self.BASE_WALKING_SPEED = 150   # 参考DIAGONAL_SPEED
         
         # 移动相关参数
         self.ACCELERATION_TIME = 0.05   # 减少加速时间
@@ -56,8 +56,8 @@ class SpeedCalculator:
             # 行走状态：使用DIAGONAL_SPEED作为基础速度
             base_speed = self.DIAGONAL_SPEED
         
-        # 实际速度 = 基础速度 * (识别的speed百分比 / 100)
-        actual_speed = base_speed * (speed_percentage / 100.0)
+        # 实际速度 = (1 + 识别的speed百分比 / 100) * 基础速度
+        actual_speed = base_speed * (1 + speed_percentage / 100.0)
         return actual_speed
     
     def calculate_move_time(self, distance, speed_percentage, is_running=True):
@@ -76,7 +76,7 @@ class SpeedCalculator:
             base_speed = self.DIAGONAL_SPEED
         
         # 根据识别的速度百分比调整实际速度
-        actual_speed = base_speed * (speed_percentage / 100.0)
+        actual_speed = base_speed * (1 + speed_percentage / 100.0)
         
         # 基础移动时间：距离 / 实际速度
         base_time = distance / actual_speed
@@ -787,6 +787,15 @@ class YaoqiAttacker:
                             })
         
         return monsters
+    
+    def detect_monsters_fast(self, frame_rgb):
+        """快速检测怪物 - 轻量级版本"""
+        try:
+            # 使用与 detect_monsters 相同的逻辑，保持兼容性
+            return self.detect_monsters(frame_rgb)
+        except Exception as e:
+            print(f"快速怪物检测错误: {e}")
+            return []
 
     def find_nearest_monster(self, frame_rgb, character_x, character_y):
         """找到最近的怪物"""
@@ -813,149 +822,181 @@ class YaoqiAttacker:
             print(f"寻找最近怪物失败: {e}")
             return None
 
-    def attack_nearest_monster(self, frame):
-        """攻击最近的怪物"""
+    def attack_nearest_monster_advanced(self, frame):
+        """高级攻击最近的怪物 - 每次检测释放一个技能"""
         try:
-            # 激活游戏窗口
-            try:
-                game_window = gw.getWindowsWithTitle("地下城与勇士：创新世纪")[0]
-                game_window.activate()
-            except Exception as e:
-                print(f"激活窗口失败: {e}")
+            frame_rgb = cv2.cvtColor(frame, cv2.COLOR_BGR2RGB)
+            monsters = self.detect_monsters(frame_rgb)
+            
+            if not monsters:
+                return False
             
             # 获取角色位置
-            frame_rgb = cv2.cvtColor(frame, cv2.COLOR_BGR2RGB)
-            cheng_hao_x, cheng_hao_y = self.get_positions(frame_rgb)
+            character_x, character_y = self.get_positions(frame_rgb)
+            if character_x is None or character_y is None:
+                character_x, character_y = 533, 300  # 默认位置
             
-            if cheng_hao_x is None or cheng_hao_y is None:
-                print("⚠️ 未检测到角色位置，但继续攻击")
-                return self._execute_attack(frame, 500, 300, False)  # 使用默认位置
+            # 分类怪物
+            bosses = [m for m in monsters if m['type'] == 'boss']
+            regular_monsters = [m for m in monsters if m['type'] == 'monster']
+            
+            # 优先攻击Boss
+            targets = bosses if bosses else regular_monsters
             
             # 找到最近的怪物
-            nearest_monster = self.find_nearest_monster(frame_rgb, cheng_hao_x, cheng_hao_y)
+            closest_monster = min(targets, key=lambda m: self.calculate_distance(
+                (character_x, character_y), (m['x'], m['y'])
+            ))
             
-            if nearest_monster:
-                monster_x = nearest_monster['x']
-                monster_y = nearest_monster['y']
-                is_boss = nearest_monster['type'] == 'boss'
-                
-                print(f"🤖 角色位置: ({cheng_hao_x}, {cheng_hao_y})")
-                print(f"📍 最近怪物: ({monster_x}, {monster_y})")
-                
-                distance = self.calculate_distance((cheng_hao_x, cheng_hao_y), (monster_x, monster_y))
-                print(f"📏 距离: {distance:.1f}像素")
-                
-                if distance > 50:
-                    success = self.move_to_monster(monster_x, monster_y, cheng_hao_x, cheng_hao_y)
-                    if not success:
-                        print("⚠️ 移动失败，但继续攻击")
-                
-                return self._execute_attack(frame, monster_x, monster_y, is_boss)
+            is_boss = closest_monster['type'] == 'boss'
+            distance = self.calculate_distance((character_x, character_y), (closest_monster['x'], closest_monster['y']))
+            
+            print(f"🎯 高级攻击最近的{'Boss' if is_boss else '怪物'}: ({closest_monster['x']}, {closest_monster['y']}), 距离: {distance:.1f}")
+            
+            # 使用高级攻击系统
+            if is_boss:
+                return self.attack_boss_advanced(frame, closest_monster['x'], closest_monster['y'])
             else:
-                print("⚠️ 未找到怪物，执行默认攻击")
-                return self._execute_attack(frame, 500, 300, False)
+                return self.attack_monster_advanced(frame, closest_monster['x'], closest_monster['y'])
             
         except Exception as e:
-            print(f"攻击最近怪物失败: {e}")
+            print(f"高级攻击最近怪物失败: {e}")
             return False
+    
+    def attack_nearest_monster(self, frame):
+        """攻击最近的怪物 - 兼容性方法"""
+        return self.attack_nearest_monster_advanced(frame)
     
     def attack_monster(self, frame, monster_x=None, monster_y=None, is_boss=False):
-        """攻击怪物 - 优先攻击最近怪物"""
+        """攻击怪物 - 高级攻击系统"""
         if monster_x is None or monster_y is None:
             # 如果没有指定怪物位置，自动寻找最近的怪物
-            return self.attack_nearest_monster(frame)
+            return self.attack_nearest_monster_advanced(frame)
         else:
-            # 攻击指定位置的怪物（保持向后兼容）
-            try:
-                game_window = gw.getWindowsWithTitle("地下城与勇士：创新世纪")[0]
-                game_window.activate()
-            except Exception as e:
-                print(f"激活窗口失败: {e}")
-            
-            frame_rgb = cv2.cvtColor(frame, cv2.COLOR_BGR2RGB)
-            cheng_hao_x, cheng_hao_y = self.get_positions(frame_rgb)
-            
-            if cheng_hao_x is not None and cheng_hao_y is not None:
-                print(f"🤖 角色位置: ({cheng_hao_x}, {cheng_hao_y})")
-                print(f"📍 目标怪物: ({monster_x}, {monster_y})")
-                
-                distance = self.calculate_distance((cheng_hao_x, cheng_hao_y), (monster_x, monster_y))
-                print(f"📏 距离: {distance:.1f}像素")
-                
-                if distance > 50:
-                    self.move_to_monster(monster_x, monster_y, cheng_hao_x, cheng_hao_y)
+            # 攻击指定位置的怪物（高级版本）
+            if is_boss:
+                return self.attack_boss_advanced(frame, monster_x, monster_y)
             else:
-                print("⚠️ 未检测到角色位置，但继续攻击")
+                return self.attack_monster_advanced(frame, monster_x, monster_y)
+    
+    def attack_monster_advanced(self, frame, monster_x, monster_y):
+        """高级攻击小怪 - 每次检测释放一个技能"""
+        try:
+            # 获取角色位置
+            frame_rgb = cv2.cvtColor(frame, cv2.COLOR_BGR2RGB)
+            character_x, character_y = self.get_positions(frame_rgb)
             
-            return self._execute_attack(frame, monster_x, monster_y, is_boss)  # 攻击指定位置的怪物
+            if character_x is None or character_y is None:
+                character_x, character_y = 533, 300  # 默认位置
+            
+            print(f"🗡️ 高级攻击小怪: ({monster_x}, {monster_y})")
+            
+            # 距离判断
+            distance = ((character_x - monster_x)**2 + (character_y - monster_y)**2)**0.5
+            
+            if distance < 80:  # 在攻击范围内
+                self._continuous_attack(frame)
+            else:
+                # 移动到怪物位置
+                print(f"🏃 移动到怪物位置")
+                move_success = self.move_to_monster(monster_x, monster_y, character_x, character_y)
+                if move_success:
+                    self._continuous_attack(frame)
+            
+            return True
+            
+        except Exception as e:
+            print(f"高级攻击小怪错误: {e}")
+            return False
+    
+    def attack_boss_advanced(self, frame, boss_x, boss_y):
+        """高级攻击Boss - 每次检测释放一个技能"""
+        try:
+            # 获取角色位置
+            frame_rgb = cv2.cvtColor(frame, cv2.COLOR_BGR2RGB)
+            character_x, character_y = self.get_positions(frame_rgb)
+            
+            if character_x is None or character_y is None:
+                character_x, character_y = 533, 300  # 默认位置
+            
+            print(f"👹 高级攻击Boss: ({boss_x}, {boss_y})")
+            
+            # Boss攻击范围更大
+            distance = ((character_x - boss_x)**2 + (character_y - boss_y)**2)**0.5
+            
+            if distance < 100:  # Boss攻击范围
+                self._continuous_boss_attack(frame)
+            else:
+                # 移动到Boss位置
+                print(f"🏃 移动到Boss位置")
+                move_success = self.move_to_monster(boss_x, boss_y, character_x, character_y)
+                if move_success:
+                    self._continuous_boss_attack(frame)
+                else:
+                    # 移动失败也尝试远程攻击
+                    self._continuous_boss_attack(frame)
+            
+            return True
+            
+        except Exception as e:
+            print(f"高级攻击Boss错误: {e}")
+            return False
+    
+    def _continuous_attack(self, frame):
+        """持续攻击 - 每次检测到怪物释放一个技能"""
+        try:
+            # 获取当前可用技能
+            available_skills = self.get_available_skills(frame)
+            
+            if available_skills:
+                # 随机选择一个可用技能释放
+                skill_key = random.choice(available_skills)
+                print(f"⚔️ 检测到怪物，释放技能: {skill_key}")
+                
+                # 释放一个技能
+                key_code = self.skill_key_map[skill_key]
+                self.input_controller.press_key(key_code, 0.05)
+                
+                print(f"✅ 技能 {skill_key} 释放完成")
+            else:
+                # 没有可用技能时使用普通攻击
+                print("⚔️ 无可用技能，使用普通攻击")
+                self.input_controller.press_key(88, 0.05)  # X键普攻
+
+        except Exception as e:
+            print(f"持续攻击错误: {e}")
+    
+    def _continuous_boss_attack(self, frame):
+        """持续攻击Boss - 每次检测到Boss释放一个技能"""
+        try:
+            # 获取当前可用技能
+            available_skills = self.get_available_skills(frame)
+            
+            if available_skills:
+                # 随机选择一个可用技能释放
+                skill_key = random.choice(available_skills)
+                print(f"👹 检测到Boss，释放技能: {skill_key}")
+                
+                # 释放一个技能
+                key_code = self.skill_key_map[skill_key]
+                self.input_controller.press_key(key_code, 0.05)
+                
+                print(f"✅ Boss技能 {skill_key} 释放完成")
+            else:
+                # 没有可用技能时使用普通攻击
+                print("⚔️ 无可用技能，使用普通攻击")
+                self.input_controller.press_key(88, 0.05)  # X键普攻
+
+        except Exception as e:
+            print(f"Boss持续攻击错误: {e}")
     
     def _execute_attack(self, frame, monster_x, monster_y, is_boss=False):
-        """执行攻击循环"""
-        with mss.mss() as sct:
-            attack_rounds = 0
-            max_attack_rounds = 10  # 最大攻击轮数
-            
-            while attack_rounds < max_attack_rounds:
-                attack_rounds += 1
-                
-                # 获取当前截图
-                screenshot = sct.grab(self.region)
-                frame_bgr = cv2.cvtColor(np.array(screenshot), cv2.COLOR_BGRA2BGR)
-                frame_rgb = cv2.cvtColor(np.array(screenshot), cv2.COLOR_BGRA2RGB)
-                
-                # 检查角色位置
-                cheng_hao_x, cheng_hao_y = self.get_positions(frame_rgb)
-                if cheng_hao_x is not None and cheng_hao_y is not None:
-                    current_distance = self.calculate_distance((cheng_hao_x, cheng_hao_y), (monster_x, monster_y))
-                    self.face_monster(cheng_hao_x, monster_x)
-                    print(f"🤖 角色位置: ({cheng_hao_x}, {cheng_hao_y}), 距离: {current_distance:.1f}像素")
-                else:
-                    print("未检测到角色位置，默认攻击")
-                
-                # 获取可用技能
-                available_skills = self.get_available_skills(frame_bgr)
-                
-                # 释放技能
-                skill_count = random.randint(2, 3)
-                print(f"计划释放 {skill_count} 个技能")
-                used_skills = []
-                
-                for i in range(skill_count):
-                    if available_skills:
-                        skill_key = random.choice(available_skills)
-                        available_skills.remove(skill_key)
-                        used_skills.append(skill_key)
-                    else:
-                        skill_key = random.choice(self.skill_keys)
-                    
-                    key_code = self.skill_key_map[skill_key]
-                    press_duration = random.uniform(0.1311, 0.1511)
-                    sleep_duration = random.uniform(0.1011, 0.1511)
-                    
-                    print(f"⚔️ 释放技能 {skill_key} (第 {i+1}/{skill_count})")
-                    self.input_controller.press_key(key_code, press_duration)
-                    time.sleep(sleep_duration)
-                
-                # 普通攻击
-                x_press_duration = random.uniform(0.01011, 0.03011)
-                x_sleep_duration = random.uniform(0.01011, 0.03011)
-                print("🗡️ 执行普通攻击 X")
-                self.input_controller.press_key(88, x_press_duration)  # X键
-                time.sleep(x_sleep_duration)
-                
-                # 检查怪物是否还存在
-                current_frame_rgb = cv2.cvtColor(np.array(sct.grab(self.region)), cv2.COLOR_BGRA2RGB)
-                monster_still_exists = self._check_monster_exists(current_frame_rgb, monster_x, monster_y, is_boss)
-                
-                if not monster_still_exists:
-                    print("怪物已消失，停止攻击")
-                    return True
-                
-                # 短暂休息
-                time.sleep(0.5)
-            
-            print(f"攻击轮数达到上限({max_attack_rounds})，停止攻击")
-            return False
+        """执行攻击 - 兼容性方法"""
+        # 使用高级攻击系统
+        if is_boss:
+            return self.attack_boss_advanced(frame, monster_x, monster_y)
+        else:
+            return self.attack_monster_advanced(frame, monster_x, monster_y)
     
     def _check_monster_exists(self, frame_rgb, monster_x, monster_y, is_boss=False):
         """检查怪物是否还存在"""

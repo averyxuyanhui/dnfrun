@@ -43,43 +43,37 @@ class MemoryManager:
             return 0.0
     
     def force_garbage_collection(self):
-        """强制垃圾回收 - 增强版"""
+        """强制垃圾回收 - 安全版本"""
         try:
             total_collected = 0
             
-            # 多次调用gc.collect()以确保彻底清理
-            for i in range(5):  # 增加清理轮数
+            # 🛡️ 减少清理轮数避免过度清理
+            for i in range(2):  # 减少到2轮，避免过度清理
                 collected = gc.collect()
                 total_collected += collected
                 if collected == 0:
                     break
-                # 短暂等待让系统处理
-                time.sleep(0.01)
+                # 增加等待时间让系统稳定
+                time.sleep(0.05)
             
-            # 清理OpenCV缓存
-            try:
-                import cv2
-                cv2.destroyAllWindows()
-            except:
-                pass
+            # 🚫 暂时禁用CV2窗口清理，可能导致崩溃
+            # try:
+            #     import cv2
+            #     cv2.destroyAllWindows()
+            # except:
+            #     pass
             
-            # 清理numpy缓存
-            try:
-                import numpy as np
-                # numpy没有直接的缓存清理方法，但我们可以触发gc
-                pass
-            except:
-                pass
-                
-            # 清理YOLO相关缓存
+            # 只在GPU内存真的很高时才清理
             try:
                 import torch
                 if torch.cuda.is_available():
-                    torch.cuda.empty_cache()
+                    gpu_memory = torch.cuda.memory_allocated() / 1024**2  # MB
+                    if gpu_memory > 1000:  # 只有超过1GB时才清理
+                        torch.cuda.empty_cache()
             except:
                 pass
                 
-            print(f"🧹 增强内存清理完成，总回收对象数: {total_collected}")
+            print(f"🧹 安全内存清理完成，总回收对象数: {total_collected}")
             return True
         except Exception as e:
             print(f"❌ 内存清理失败: {e}")
@@ -90,16 +84,16 @@ class MemoryManager:
         current_memory = self.get_memory_usage()
         memory_percent = self.get_memory_percent()
         
-        # 更积极的内存清理策略
+        # 🛡️ 更保守的内存清理策略，避免过度清理导致崩溃
         should_cleanup = False
         
         if current_memory > self.force_gc_threshold:
             print(f"⚠️ 进程内存使用过高: {current_memory:.1f}MB (阈值: {self.force_gc_threshold:.1f}MB)")
             should_cleanup = True
-        elif memory_percent > 80:  # 降低系统内存阈值
-            print(f"⚠️ 系统内存使用过高: {memory_percent:.1f}% (阈值: 80%)")
+        elif memory_percent > 85:  # 提高系统内存阈值，更保守
+            print(f"⚠️ 系统内存使用过高: {memory_percent:.1f}% (阈值: 85%)")
             should_cleanup = True
-        elif current_memory > self.max_memory_mb * 0.5:  # 50%时也进行定期清理
+        elif current_memory > self.max_memory_mb * 0.7:  # 提高到70%，减少清理频率
             print(f"🔄 定期内存清理: {current_memory:.1f}MB ({memory_percent:.1f}%)")
             should_cleanup = True
             

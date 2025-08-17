@@ -15,6 +15,9 @@ class AdvancedMovementController:
         """初始化高级移动控制器"""
         self.input_controller = input_controller or create_input_controller("默认")
         
+        # 速度属性 - 由shenyuan.py的OCR识别后设置，不设默认值
+        self.speed = None  # 等待shenyuan.py设置OCR识别的速度值
+        
         # 方向键映射
         self.key_map = {
             'right': 39, 'left': 37, 'up': 38, 'down': 40
@@ -25,7 +28,7 @@ class AdvancedMovementController:
         self.current_movement_keys = []
         self.is_moving = False
         
-        print("AdvancedMovementController初始化完成")
+        print("AdvancedMovementController初始化完成（等待速度设置）")
     
     def calculate_movement_to_45_degree(self, dx, dy):
         """智能角度计算 - 将任意角度转换为8方向移动"""
@@ -34,7 +37,12 @@ class AdvancedMovementController:
         if euclidean_distance < 30:  # 距离太近
             return None, 0, None, 0
         
-        # 计算角度
+        # 检查速度是否已设置
+        if self.speed is None:
+            print("⚠️ 警告：速度未设置，无法计算移动时间！请先在shenyuan.py中进行OCR速度识别")
+            return None, 0, None, 0
+        
+        # 计算角度和方向...（保持原有逻辑）
         angle = math.degrees(math.atan2(dy, dx))
         if angle < 0:
             angle += 360
@@ -61,40 +69,49 @@ class AdvancedMovementController:
                 min_diff = diff
                 best_direction = keys
         
-        # 计算实际移动距离（不是直线距离）
+        # 计算实际移动距离
         if len(best_direction) == 1:
-            # 单方向移动
             if best_direction[0] in ['left', 'right']:
-                # 纯x轴移动，距离就是x轴距离
                 actual_distance = abs(dx)
             else:
-                # 纯y轴移动，距离就是y轴距离
                 actual_distance = abs(dy)
         else:
-            # 斜向移动，使用斜边距离
             actual_distance = math.sqrt(dx*dx + dy*dy)
         
-        # 计算移动时间（基于移动方向的不同移速）
-        x_speed = 480  # x轴速度480像素每秒
-        y_speed = 168  # y轴速度168像素每秒
-        diagonal_speed = 300  # 斜向速度300像素每秒
-        speed_percentage = getattr(self, 'speed', 100) / 100.0  # 速度百分比
+        # 🔥 使用shenyuan.py中OCR识别的速度值计算
+        # 基础速度（100%时的像素/秒）
+        base_x_speed = 256      # x轴基础速度
+        base_y_speed = 88       # y轴基础速度  
+        base_diagonal_speed = 150  # 斜向基础速度
         
-        # 判断移动方向并选择对应速度
+        # 使用OCR识别的速度百分比 - 新公式: (1 + OCR百分比/100) * 基础速度
+        speed_multiplier = 1 + (self.speed / 100.0)
+        
+        print(f"🏃‍♂️ 速度计算详情:")
+        print(f"   ├─ shenyuan OCR速度: {self.speed}%")
+        print(f"   ├─ 速度系数: 1 + ({self.speed}%/100) = {speed_multiplier:.3f}")
+        
+        # 根据移动方向计算实际速度
         if len(best_direction) == 1:
-            # 单方向移动
             if best_direction[0] in ['left', 'right']:
-                # 纯x轴移动
-                actual_speed = x_speed * speed_percentage
+                # X轴移动：实际速度 = (1 + OCR百分比/100) × 基础x轴速度
+                actual_speed = base_x_speed * speed_multiplier
+                print(f"   ├─ X轴移动: {base_x_speed} × {speed_multiplier:.3f} = {actual_speed:.1f} px/s")
             else:
-                # 纯y轴移动
-                actual_speed = y_speed * speed_percentage
+                # Y轴移动：实际速度 = (1 + OCR百分比/100) × 基础y轴速度
+                actual_speed = base_y_speed * speed_multiplier
+                print(f"   ├─ Y轴移动: {base_y_speed} × {speed_multiplier:.3f} = {actual_speed:.1f} px/s")
         else:
-            # 斜向移动
-            actual_speed = diagonal_speed * speed_percentage
+            # 斜向移动：实际速度 = (1 + OCR百分比/100) × 基础斜向速度
+            actual_speed = base_diagonal_speed * speed_multiplier
+            print(f"   ├─ 斜向移动: {base_diagonal_speed} × {speed_multiplier:.3f} = {actual_speed:.1f} px/s")
         
-        # 计算移动时间（这是从第二次按键开始到结束的时间）
-        move_time = min(max(actual_distance / actual_speed, 0.1), 3.0)  # 0.1-3.0秒范围
+        # 计算移动时间
+        move_time = actual_distance / actual_speed
+        move_time = min(max(move_time, 0.1), 3.0)  # 限制在0.1-3.0秒范围
+        
+        print(f"   ├─ 移动距离: {actual_distance:.1f} px")
+        print(f"   └─ 计算时间: {actual_distance:.1f} ÷ {actual_speed:.1f} = {move_time:.3f}s")
         
         return best_direction, move_time, None, 0
     
@@ -342,27 +359,7 @@ class AdvancedMovementController:
         except Exception as e:
             print(f"停止移动失败: {e}")
     
-    def test_all_diagonal_methods(self):
-        """测试所有斜向移动方案"""
-        test_movements = [
-            (['right', 'down'], "右下"),
-            (['left', 'up'], "左上"),
-            (['right', 'up'], "右上"),
-            (['left', 'down'], "左下")
-        ]
-        
-        methods = ["v1", "v2", "v3", "v4"]
-        
-        print("\n🎯 开始测试所有斜向移动方案")
-        
-        for method in methods:
-            print(f"\n=== 测试方案 {method} ===")
-            for movement_keys, description in test_movements:
-                print(f"测试{description}移动...")
-                self.execute_optimized_movement(movement_keys, 1.5, method)
-                time.sleep(0.5)  # 间隔0.5秒
-        
-        print("\n🎯 测试完成！")
+
     
     def move_to_target_with_smart_method(self, current_x, current_y, target_x, target_y, speed_percentage=100, target_type="monster"):
         """使用智能方案选择的移动到目标位置"""
